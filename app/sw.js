@@ -7,7 +7,7 @@
 // (scripts/build-site.js), so when any file changes this file changes too. The
 // browser notices on the next visit with a connection, saves a complete new
 // copy, and switches to it - never a mix of old and new files.
-const VERSION = "c350ec5a5c";
+const VERSION = "13a9332c2c";
 const CACHE = `job-helper-${VERSION}`;
 
 // Everything the app needs to run. Paths are relative to this file.
@@ -16,6 +16,7 @@ const FILES = [
   "./index.html",
   "./app.css",
   "./app.js",
+  "./advice.js",
   "./templates.json",
   "./manifest.webmanifest",
   "./icon-192.png",
@@ -35,7 +36,9 @@ self.addEventListener("install", (event) => {
     caches
       .open(CACHE)
       .then((cache) => cache.addAll(FILES.map((file) => new Request(file, { cache: "reload" }))))
-      .then(() => self.skipWaiting())
+      // A new version waits until the app has been closed before taking over,
+      // so a running app never gets half of its files from the next version.
+      .then(() => (DEVELOPING ? self.skipWaiting() : undefined))
   );
 });
 
@@ -44,7 +47,7 @@ self.addEventListener("activate", (event) => {
     caches
       .keys()
       .then((names) => Promise.all(names.filter((name) => name.startsWith("job-helper-") && name !== CACHE).map((name) => caches.delete(name))))
-      .then(() => self.clients.claim())
+      .then(() => (DEVELOPING ? self.clients.claim() : undefined))
   );
 });
 

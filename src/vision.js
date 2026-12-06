@@ -15,7 +15,12 @@
 //
 // Nothing here depends on one particular card design.
 
-export const TEMPLATE_VERSION = 2;
+export const TEMPLATE_VERSION = 3;
+// Rank number 13 in the bank is not a rank: it is the decoy class, shapes that
+// a damaged rank can turn into (a lone 1 or 0 from a "10", a 9 without its
+// tail). A card whose rank matches a decoy best, or barely beats one, is refused.
+const DECOY = 13;
+const RANK_VALUES = 14;
 export const RANK_W = 24; // standard size a rank shape is stretched to
 export const RANK_H = 32;
 export const SUIT_W = 24;
@@ -27,17 +32,56 @@ export const SUIT_H = 24;
 const REGION = { u0: -0.02, v0: -0.02, u1: 0.42, v1: 0.62 };
 const PATCH_W = 80;
 const PATCH_H = 163;
-const PATCH = PATCH_W * PATCH_H;
+// The lower part of the card, where the designs print one large suit mark. It
+// gives a second, independent reading of the suit.
+const LOWER_REGION = { u0: 0.03, v0: 0.42, u1: 0.97, v1: 0.99 };
+const LOWER_W = 72;
+const LOWER_H = 61;
 
-const MIN_SCORE = 0.6; // below this a match is rejected rather than guessed
-const MIN_LEAD = 0.05; // a rank must beat the best different rank by this much
+// Match quality below this is rejected rather than guessed. Ranks on the real
+// test pictures never scored under 0.74; a blurred, dark, far-away 8 once
+// scored 0.64 as a 4, which is why the floor sits between the two.
+const MIN_SCORE = 0.68;
+const MIN_LEAD = 0.08; // a rank must beat the best different rank by this much (real cards: 0.12 or more)
 // For suits the lead is judged as a share of the most it could be for that pair
 // of shapes: a club and a spade are so alike that even a perfect club only
 // leads a spade by a little. 1 = exactly the winner, 0 = a coin flip.
 const MIN_SUIT_LEAD = 0.3;
+// ...and it must also lead by this much outright, because that share is
+// unreliable when the two reference shapes being compared are nearly identical.
+const MIN_SUIT_MARGIN = 0.03;
+// A card narrower than this many camera pixels is too small to read safely:
+// its rank is only about ten pixels tall and breaks into fragments.
+const MIN_CARD_WIDTH = 52;
+// Every card is read a second time with the ink threshold lowered to this
+// fraction. If the answer changes, the reading was balanced on a knife edge
+// (a stem that just separated, a stroke that just broke) and is refused.
+const SECOND_LOOK = 0.85;
+// Two normalised shapes that correlate at least this well are the same shape.
+const SAME_SHAPE = 0.95;
+// When the rank and suit mark touched and had to be cut apart, part of the
+// rank may have been cut off (a 9 without its tail reads as a Q), so the match
+// must be this strong before it is believed.
+const MIN_SCORE_AFTER_CUT = 0.85;
+// Rank search shortlist: this many best quick matches overall, plus this many
+// for each rank, go on to the full comparison.
+const OVERALL_KEPT = 48;
+const PER_RANK_KEPT = 3;
 // The darkest part of a rank or suit mark must be at least this much darker than
 // the paper (0..255). A corner washed out by a reflection fails this.
 const MIN_INK = 90;
+// ...and at least this many pixels of the flattened mark must be that dark.
+const MIN_STRONG_PIXELS = 10;
+// The large suit mark counts as a confident reading at this score and lead.
+const BIG_SUIT_SCORE = 0.8;
+const BIG_SUIT_MARGIN = 0.04;
+// Club or spade, from the "rise" of the LARGE suit mark (see riseOf). Measured
+// on real pictures, on an outside reviewer's synthetic machines and on the
+// practice cards under blur: clubs came out at 0.13 or less (95% at 0.09 or
+// less), spades at 0.12 or more (95% at 0.16 or more). Between the two limits
+// the mark casts no vote. The small mark is too noisy to vote at all.
+const CLUB_RISE = 0.07; // this or less: a club
+const SPADE_RISE = 0.15; // this or more: a spade
 // Real red marks measure roughly 140 to 230 and black ones about -10 to 20, so
 // the gap between these two limits is where the reader refuses to decide.
 const RED_SURE = 70; // redness above this: certainly hearts/diamonds
@@ -233,33 +277,54 @@ export function createDetector() {
         return { x: bestX, y: bestY };
       });
 
-    // Cards that touch read as one wide white region. Work out how many cards
-    // it holds (from the width of the separate cards beside it, or five if the
-    // whole row is one strip) and cut it into that many equal cards.
+    // Cards that touch read as one wide white region. Take everything on the
+    // same line as the biggest such region, and find how many cards each piece
+    // must hold (five in all) so that every card comes out about the same width.
     let touching = false;
-    for (const blob of wide) {
-      const widths = blobs
-        .filter((card) => !card.quad && card.h > 0.8 * blob.h && card.h < 1.25 * blob.h)
-        .map((card) => card.w)
-        .sort((p, q) => p - q);
-      const aspect = blob.w / blob.h;
-      let count = 0;
-      if (widths.length > 0) count = Math.round(blob.w / widths[widths.length >> 1]);
-      else if (aspect >= 3.0) count = 5;
-      if (count < 2 || count > 5) continue;
-      const map = squareToQuad(cornersOf(blob));
-      const point = (u, v) => {
-        const den = map[6] * u + map[7] * v + 1;
-        return { x: (map[0] * u + map[1] * v + map[2]) / den, y: (map[3] * u + map[4] * v + map[5]) / den };
+    wide.sort((p, q) => q.area - p.area);
+    for (const anchor of wide.slice(0, 3)) {
+      const line = [...blobs.filter((blob) => !blob.quad), ...wide]
+        .filter((blob) => blob.h > 0.8 * anchor.h && blob.h < 1.25 * anchor.h && Math.abs(blob.cy - anchor.cy) < 0.35 * anchor.h)
+        .sort((p, q) => p.cx - q.cx);
+      if (line.length > 5) continue;
+      let best = null;
+      const counts = new Array(line.length).fill(1);
+      const consider = (index, left) => {
+        if (index === line.length - 1) {
+          counts[index] = left;
+          const units = line.map((blob, i) => blob.w / counts[i]);
+          const widest = Math.max(...units);
+          const narrowest = Math.min(...units);
+          const shape = units.reduce((sum, value) => sum + value, 0) / units.length / anchor.h;
+          const spread = widest / narrowest;
+          if (shape >= 0.5 && shape <= 1.0 && spread <= 1.3 && (!best || spread < best.spread)) best = { spread, counts: counts.slice() };
+          return;
+        }
+        for (let k = 1; k <= left - (line.length - 1 - index); k++) {
+          counts[index] = k;
+          consider(index + 1, left - k);
+        }
       };
-      for (let i = 0; i < count; i++) {
-        blobs.push({
-          w: blob.w / count, h: blob.h, cx: blob.minX + ((i + 0.5) * blob.w) / count, cy: blob.cy,
-          area: blob.area / count,
-          quad: [point(i / count, 0), point((i + 1) / count, 0), point((i + 1) / count, 1), point(i / count, 1)],
-        });
-      }
+      if (line.length >= 1) consider(0, 5);
+      if (!best) continue;
+      line.forEach((blob, n) => {
+        const count = best.counts[n];
+        if (count < 2) return;
+        const map = squareToQuad(cornersOf(blob));
+        const point = (u, v) => {
+          const den = map[6] * u + map[7] * v + 1;
+          return { x: (map[0] * u + map[1] * v + map[2]) / den, y: (map[3] * u + map[4] * v + map[5]) / den };
+        };
+        for (let i = 0; i < count; i++) {
+          blobs.push({
+            w: blob.w / count, h: blob.h, cx: blob.minX + ((i + 0.5) * blob.w) / count, cy: blob.cy,
+            area: blob.area / count,
+            quad: [point(i / count, 0), point((i + 1) / count, 0), point((i + 1) / count, 1), point(i / count, 1)],
+          });
+        }
+      });
       touching = true;
+      break;
     }
 
     const row = pickRow(blobs);
@@ -352,7 +417,34 @@ export function normaliseShape(values) {
 const RED_SUITS = [false, true, true, false]; // clubs, diamonds, hearts, spades
 const BLACK_SUITS = [true, false, false, true];
 
-export function createReader(bank) {
+// Half-resolution copy of a rank shape (24x32 -> 12x16), normalised. Used for
+// a quick first pass over the bank.
+const COARSE_W = RANK_W / 2;
+const COARSE_H = RANK_H / 2;
+function coarsen(shape, out) {
+  for (let j = 0; j < COARSE_H; j++) {
+    for (let i = 0; i < COARSE_W; i++) {
+      const p = j * 2 * RANK_W + i * 2;
+      out[j * COARSE_W + i] = shape[p] + shape[p + 1] + shape[p + RANK_W] + shape[p + RANK_W + 1];
+    }
+  }
+  // (normaliseShape is not used here: its "is this blank?" test assumes ink on
+  // a 0..255 scale, and this input is already normalised to tiny values.)
+  let mean = 0;
+  for (let i = 0; i < out.length; i++) mean += out[i];
+  mean /= out.length;
+  let norm = 0;
+  for (let i = 0; i < out.length; i++) {
+    out[i] -= mean;
+    norm += out[i] * out[i];
+  }
+  if (!(norm > 0)) return false;
+  norm = Math.sqrt(norm);
+  for (let i = 0; i < out.length; i++) out[i] /= norm;
+  return true;
+}
+
+export function createReader(bank, { exactSearch = false } = {}) {
   if (
     !bank || bank.version !== TEMPLATE_VERSION ||
     bank.rankW !== RANK_W || bank.rankH !== RANK_H || bank.suitW !== SUIT_W || bank.suitH !== SUIT_H ||
@@ -360,38 +452,76 @@ export function createReader(bank) {
   ) {
     throw new Error("Card templates are missing or out of date. Re-run the template maker.");
   }
-  const prepare = (entries, key) =>
-    entries
-      .map((entry) => {
-        const data = Float32Array.from(entry.data);
-        return normaliseShape(data) ? { value: entry[key], data } : null;
-      })
-      .filter(Boolean);
-  const rankBank = prepare(bank.ranks, "rank");
-  const suitBank = prepare(bank.suits, "suit");
+  // Every entry must be the right size and finite, and every rank and suit
+  // must be present: a missing competitor would make a lead look stronger.
+  const prepare = (entries, key, size, count, what) => {
+    const seen = new Set();
+    const prepared = [];
+    for (const entry of entries) {
+      const value = entry[key];
+      if (!Number.isInteger(value) || value < 0 || value >= count || !Array.isArray(entry.data) || entry.data.length !== size) {
+        throw new Error(`Card templates: a ${what} entry is malformed. Re-run the template maker.`);
+      }
+      const data = Float32Array.from(entry.data);
+      if (!data.every(Number.isFinite)) throw new Error(`Card templates: a ${what} entry has bad numbers.`);
+      if (!normaliseShape(data)) continue;
+      seen.add(value);
+      prepared.push({ value, data });
+    }
+    if (seen.size !== count) throw new Error(`Card templates: only ${seen.size} of ${count} ${what}s are present.`);
+    return prepared;
+  };
+  const rankBank = prepare(bank.ranks, "rank", RANK_W * RANK_H, RANK_VALUES, "rank");
+  // Quick-pass copies of every rank shape, packed into one array.
+  const coarseSize = COARSE_W * COARSE_H;
+  const coarseBank = new Float32Array(rankBank.length * coarseSize);
+  rankBank.forEach((entry, n) => {
+    const small = new Float32Array(coarseSize);
+    coarsen(entry.data, small);
+    coarseBank.set(small, n * coarseSize);
+  });
+  const coarseShape = new Float32Array(coarseSize);
+  const coarseScore = new Float32Array(rankBank.length);
+  const sortedScore = new Float32Array(rankBank.length);
+  const rankTop = new Float32Array(RANK_VALUES * PER_RANK_KEPT); // best quick scores per rank
+  const rankTopIndex = new Int32Array(RANK_VALUES * PER_RANK_KEPT);
+  const shortlist = new Int32Array(rankBank.length);
+  const suitBank = prepare(bank.suits, "suit", SUIT_W * SUIT_H, 4, "suit");
 
-  // Scratch space, reused for every card.
-  const bufR = new Float32Array(PATCH);
-  const bufG = new Float32Array(PATCH);
-  const bufB = new Float32Array(PATCH);
-  const ink = new Float32Array(PATCH);
-  const red = new Float32Array(PATCH);
-  const mark = new Int16Array(PATCH); // 0 = not ink, -1 = ink not yet labelled, >0 = shape number
-  const stack = new Int32Array(PATCH);
+  // A patch is one flattened region of the card plus scratch space for it.
+  const makePatch = (region, w, h) => ({
+    region, w, h, n: w * h,
+    r: new Float32Array(w * h), g: new Float32Array(w * h), b: new Float32Array(w * h),
+    ink: new Float32Array(w * h), red: new Float32Array(w * h),
+    mark: new Int16Array(w * h), // 0 = not ink, -1 = ink not yet labelled, >0 = shape number
+    stack: new Int32Array(w * h),
+  });
+  const index = makePatch(REGION, PATCH_W, PATCH_H); // top-left corner: rank over small suit mark
+  const lower = makePatch(LOWER_REGION, LOWER_W, LOWER_H); // lower part: the large suit mark
   const levels = new Uint16Array(256);
   const rankShape = new Float32Array(RANK_W * RANK_H);
   const suitShape = new Float32Array(SUIT_W * SUIT_H);
-  const perValue = new Float32Array(13);
+  const perValue = new Float32Array(RANK_VALUES);
+  // The shapes from the first look, kept so the second look can be compared
+  // with them directly instead of being matched against the whole bank again.
+  const firstRankShape = new Float32Array(RANK_W * RANK_H);
+  const firstSuitShape = new Float32Array(SUIT_W * SUIT_H);
+  const alike = (p, q) => {
+    let dot = 0;
+    for (let i = 0; i < p.length; i++) dot += p[i] * q[i];
+    return dot;
+  };
 
-  // Fill bufR/G/B with the corner region of the card, flattened.
-  function sample(image, map) {
+  // Fill the patch's colour buffers with its region of the card, flattened.
+  function sample(patch, image, map) {
     const { data, width, height } = image;
     const [a, b, c, d, e, f, g, h] = map;
+    const { region, w, h: ph } = patch;
     let n = 0;
-    for (let j = 0; j < PATCH_H; j++) {
-      const v = REGION.v0 + ((j + 0.5) / PATCH_H) * (REGION.v1 - REGION.v0);
-      for (let i = 0; i < PATCH_W; i++) {
-        const u = REGION.u0 + ((i + 0.5) / PATCH_W) * (REGION.u1 - REGION.u0);
+    for (let j = 0; j < ph; j++) {
+      const v = region.v0 + ((j + 0.5) / ph) * (region.v1 - region.v0);
+      for (let i = 0; i < w; i++) {
+        const u = region.u0 + ((i + 0.5) / w) * (region.u1 - region.u0);
         const den = g * u + h * v + 1;
         let px = (a * u + b * v + c) / den;
         let py = (d * u + e * v + f) / den;
@@ -407,9 +537,9 @@ export function createReader(bank) {
         const w10 = fx * (1 - fy);
         const w01 = (1 - fx) * fy;
         const w11 = fx * fy;
-        bufR[n] = data[q] * w00 + data[q + 4] * w10 + data[q2] * w01 + data[q2 + 4] * w11;
-        bufG[n] = data[q + 1] * w00 + data[q + 5] * w10 + data[q2 + 1] * w01 + data[q2 + 5] * w11;
-        bufB[n] = data[q + 2] * w00 + data[q + 6] * w10 + data[q2 + 2] * w01 + data[q2 + 6] * w11;
+        patch.r[n] = data[q] * w00 + data[q + 4] * w10 + data[q2] * w01 + data[q2 + 4] * w11;
+        patch.g[n] = data[q + 1] * w00 + data[q + 5] * w10 + data[q2 + 1] * w01 + data[q2 + 5] * w11;
+        patch.b[n] = data[q + 2] * w00 + data[q + 6] * w10 + data[q2 + 2] * w01 + data[q2 + 6] * w11;
         n++;
       }
     }
@@ -417,22 +547,24 @@ export function createReader(bank) {
 
   // Turn the sampled colours into ink (0 = bare paper, 255 = solid ink) and
   // redness, both measured against this card's own paper colour so that a dim
-  // picture or a colour cast from the room lighting cancels out.
-  function toInk() {
+  // picture or a colour cast from the room lighting cancels out. Returns the
+  // ink threshold to use: about half of the darkest ink present, within limits.
+  function toInk(patch) {
+    const { n, r: R, g: G, b: B, ink, red } = patch;
     levels.fill(0);
-    for (let i = 0; i < PATCH; i++) {
-      const r = bufR[i], g = bufG[i], b = bufB[i];
+    for (let i = 0; i < n; i++) {
+      const r = R[i], g = G[i], b = B[i];
       levels[(r < g ? (r < b ? r : b) : g < b ? g : b) | 0]++;
     }
     // Paper colour = average of the brightest fifth of the region.
     let level = 255;
     for (let count = 0; level > 0; level--) {
       count += levels[level];
-      if (count >= PATCH * 0.2) break;
+      if (count >= n * 0.2) break;
     }
     let paperR = 0, paperG = 0, paperB = 0, paperCount = 0;
-    for (let i = 0; i < PATCH; i++) {
-      const r = bufR[i], g = bufG[i], b = bufB[i];
+    for (let i = 0; i < n; i++) {
+      const r = R[i], g = G[i], b = B[i];
       if ((r < g ? (r < b ? r : b) : g < b ? g : b) >= level) {
         paperR += r; paperG += g; paperB += b; paperCount++;
       }
@@ -440,32 +572,42 @@ export function createReader(bank) {
     paperR = Math.max(1, paperR / paperCount);
     paperG = Math.max(1, paperG / paperCount);
     paperB = Math.max(1, paperB / paperCount);
-    for (let i = 0; i < PATCH; i++) {
-      const r = bufR[i] / paperR;
-      const g = bufG[i] / paperG;
-      const b = bufB[i] / paperB;
+    levels.fill(0);
+    for (let i = 0; i < n; i++) {
+      const r = R[i] / paperR;
+      const g = G[i] / paperG;
+      const b = B[i] / paperB;
       const lightest = r < g ? (r < b ? r : b) : g < b ? g : b;
       ink[i] = lightest >= 1 ? 0 : 255 * (1 - lightest);
       red[i] = 255 * (r - (g + b) / 2);
+      levels[ink[i] | 0]++;
     }
+    let darkest = 255;
+    for (let count = 0; darkest > 0; darkest--) {
+      count += levels[darkest];
+      if (count >= n * 0.02) break;
+    }
+    return Math.min(110, Math.max(60, darkest * 0.45));
   }
 
   // Connected ink shapes in the patch (touching diagonally counts).
-  function findShapes(threshold) {
-    for (let i = 0; i < PATCH; i++) mark[i] = ink[i] > threshold ? -1 : 0;
+  function findShapes(patch, threshold) {
+    const { w, h, n, ink, mark, stack } = patch;
+    for (let i = 0; i < n; i++) mark[i] = ink[i] > threshold ? -1 : 0;
     const shapes = [];
-    for (let i = 0; i < PATCH; i++) {
+    for (let i = 0; i < n; i++) {
       if (mark[i] !== -1) continue;
       const id = shapes.length + 1;
       let top = 0;
       stack[top++] = i;
       mark[i] = id;
-      let area = 0, minX = PATCH_W, maxX = 0, minY = PATCH_H, maxY = 0, peak = 0;
+      let area = 0, strong = 0, minX = w, maxX = 0, minY = h, maxY = 0, peak = 0;
       while (top > 0) {
         const k = stack[--top];
-        const x = k % PATCH_W;
-        const y = (k - x) / PATCH_W;
+        const x = k % w;
+        const y = (k - x) / w;
         area++;
+        if (ink[k] >= MIN_INK) strong++;
         if (ink[k] > peak) peak = ink[k];
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
@@ -473,23 +615,92 @@ export function createReader(bank) {
         if (y > maxY) maxY = y;
         for (let dy = -1; dy <= 1; dy++) {
           const yy = y + dy;
-          if (yy < 0 || yy >= PATCH_H) continue;
+          if (yy < 0 || yy >= h) continue;
           for (let dx = -1; dx <= 1; dx++) {
             const xx = x + dx;
-            if (xx < 0 || xx >= PATCH_W) continue;
-            const m = yy * PATCH_W + xx;
+            if (xx < 0 || xx >= w) continue;
+            const m = yy * w + xx;
             if (mark[m] === -1) { mark[m] = id; stack[top++] = m; }
           }
         }
       }
-      shapes.push({ id, area, minX, maxX, minY, maxY, w: maxX - minX + 1, h: maxY - minY + 1, peak });
+      shapes.push({ id, area, strong, minX, maxX, minY, maxY, w: maxX - minX + 1, h: maxY - minY + 1, peak });
     }
     return shapes;
   }
 
+  // Average redness of the ink inside a box of a patch. With `id`, only that
+  // shape's pixels count.
+  function rednessOf(patch, box, id = 0) {
+    const { w, ink, red, mark } = patch;
+    let inkSum = 0, redSum = 0;
+    for (let y = box.y0; y <= box.y1; y++) {
+      for (let x = box.x0; x <= box.x1; x++) {
+        const k = y * w + x;
+        if (id ? mark[k] !== id : mark[k] <= 0) continue;
+        inkSum += ink[k];
+        redSum += ink[k] * red[k];
+      }
+    }
+    return inkSum > 0 ? redSum / inkSum : 0;
+  }
+
+  // How wide a suit mark is just below its top, as a fraction of its widest
+  // row: a spade is pointed there, a club round. Diagnostic only (see read()).
+  // Returns -1 when the mark is too small to measure.
+  function tipWidth(patch, box, id = 0) {
+    const { w, mark } = patch;
+    const height = box.y1 - box.y0 + 1;
+    if (height < 12) return -1;
+    const widthAt = (y) => {
+      let count = 0;
+      for (let x = box.x0; x <= box.x1; x++) {
+        const k = y * w + x;
+        if (id ? mark[k] === id : mark[k] > 0) count++;
+      }
+      return count;
+    };
+    let widest = 0;
+    for (let y = box.y0; y <= box.y1; y++) widest = Math.max(widest, widthAt(y));
+    if (widest < 6) return -1;
+    return (widthAt(box.y0 + Math.round(0.12 * height)) + widthAt(box.y0 + Math.round(0.2 * height))) / (2 * widest);
+  }
+
+  // "Rise": going down from the top of a suit mark, the smallest amount its
+  // width grows over a stretch of 12% of its height, as a fraction of its
+  // widest row. A spade widens steadily from its point, so its rise is large
+  // everywhere. A club has a round top lobe whose sides run nearly straight
+  // down before the side lobes begin, so somewhere its rise is close to zero.
+  // Returns NaN when the mark is too small to measure.
+  function riseOf(patch, box, id = 0) {
+    const { w, mark } = patch;
+    const height = box.y1 - box.y0 + 1;
+    if (height < 16) return NaN;
+    const widths = new Float32Array(height);
+    let widest = 0;
+    for (let j = 0; j < height; j++) {
+      let count = 0;
+      const row = (box.y0 + j) * w;
+      for (let x = box.x0; x <= box.x1; x++) {
+        const k = row + x;
+        if (id ? mark[k] === id : mark[k] > 0) count++;
+      }
+      widths[j] = count;
+      if (count > widest) widest = count;
+    }
+    if (widest < 8) return NaN;
+    const span = Math.max(2, Math.round(0.12 * height));
+    let least = Infinity;
+    for (let j = Math.round(0.08 * height); j <= Math.round(0.45 * height) && j + span < height; j++) {
+      if (widths[j] < 0.28 * widest || widths[j + span] > 0.85 * widest) continue;
+      least = Math.min(least, (widths[j + span] - widths[j]) / widest);
+    }
+    return least === Infinity ? NaN : least;
+  }
+
   // Best-matching value in a bank, its lead over the best different value, and
   // that lead as a share of the largest lead those two shapes allow.
-  const bestEntry = new Array(13).fill(null);
+  const bestEntry = new Array(RANK_VALUES).fill(null);
   function match(shape, entries, allowed) {
     perValue.fill(-1);
     bestEntry.fill(null);
@@ -504,7 +715,7 @@ export function createReader(bank) {
       }
     }
     let best = -1, bestScore = -1, runner = -1, runnerUp = -1;
-    for (let value = 0; value < 13; value++) {
+    for (let value = 0; value < RANK_VALUES; value++) {
       if (perValue[value] > bestScore) {
         runner = best;
         runnerUp = bestScore;
@@ -527,14 +738,80 @@ export function createReader(bank) {
     return { value: best, score: bestScore, lead, share };
   }
 
+  // The rank bank is large, so it is searched in two passes: a quick comparison
+  // at half resolution against every shape, then the full comparison against a
+  // shortlist. The shortlist holds the best quick matches overall and the best
+  // few for every rank, so the runner-up rank is always properly represented
+  // and the lead is not flattered by leaving its best shapes out.
+  function matchRank(shape) {
+    if (exactSearch || !coarsen(shape, coarseShape)) return match(shape, rankBank, null);
+    const count = rankBank.length;
+    rankTop.fill(-2);
+    for (let n = 0; n < count; n++) {
+      let dot = 0;
+      const base = n * coarseSize;
+      for (let i = 0; i < coarseSize; i++) dot += coarseShape[i] * coarseBank[base + i];
+      coarseScore[n] = dot;
+      // Keep the best few per rank (a tiny insertion sort).
+      const slot = rankBank[n].value * PER_RANK_KEPT;
+      for (let k = 0; k < PER_RANK_KEPT; k++) {
+        if (dot > rankTop[slot + k]) {
+          for (let m = PER_RANK_KEPT - 1; m > k; m--) {
+            rankTop[slot + m] = rankTop[slot + m - 1];
+            rankTopIndex[slot + m] = rankTopIndex[slot + m - 1];
+          }
+          rankTop[slot + k] = dot;
+          rankTopIndex[slot + k] = n;
+          break;
+        }
+      }
+    }
+    sortedScore.set(coarseScore);
+    sortedScore.sort();
+    const cutoff = sortedScore[Math.max(0, count - OVERALL_KEPT)];
+    let size = 0;
+    for (let n = 0; n < count; n++) if (coarseScore[n] >= cutoff) shortlist[size++] = n;
+    for (let k = 0; k < RANK_VALUES * PER_RANK_KEPT; k++) {
+      if (rankTop[k] > -2 && coarseScore[rankTopIndex[k]] < cutoff) shortlist[size++] = rankTopIndex[k];
+    }
+
+    perValue.fill(-1);
+    bestEntry.fill(null);
+    for (let k = 0; k < size; k++) {
+      const entry = rankBank[shortlist[k]];
+      const template = entry.data;
+      let dot = 0;
+      for (let i = 0; i < template.length; i++) dot += shape[i] * template[i];
+      if (dot > perValue[entry.value]) {
+        perValue[entry.value] = dot;
+        bestEntry[entry.value] = entry;
+      }
+    }
+    let best = -1, bestScore = -1, runnerUp = -1;
+    for (let value = 0; value < RANK_VALUES; value++) {
+      if (perValue[value] > bestScore) {
+        runnerUp = bestScore;
+        bestScore = perValue[value];
+        best = value;
+      } else if (perValue[value] > runnerUp) {
+        runnerUp = perValue[value];
+      }
+    }
+    return { value: best, score: bestScore, lead: bestScore - Math.max(0, runnerUp), share: 1 };
+  }
+
+  const colourSet = (redness) => (redness > RED_SURE ? RED_SUITS : redness < BLACK_SURE ? BLACK_SUITS : null);
+
   const refuse = (reason, extra = {}) => ({
-    card: -1, ok: false, reason, rankScore: 0, rankLead: 0, suitScore: 0, suitLead: 0, redness: 0, ...extra,
+    card: -1, ok: false, reason, rankScore: 0, rankLead: 0, suitScore: 0, suitLead: 0, suitMargin: 0, redness: 0,
+    bigSuit: -1, bigScore: 0, ...extra,
   });
 
-  // Find the rank and the small suit mark among the ink shapes at one ink
-  // threshold. Returns their boxes, or { reason } when it cannot.
+  // Find the rank and the small suit mark among the ink shapes of the index
+  // patch at one ink threshold. Returns their boxes, or { reason }.
   function locate(threshold) {
-    const shapes = findShapes(threshold).filter(
+    const { mark, ink } = index;
+    const shapes = findShapes(index, threshold).filter(
       (shape) =>
         shape.area >= 12 &&
         shape.minX > 0 && shape.minY > 0 && // touching the left/top edge: card border or background
@@ -550,7 +827,7 @@ export function createReader(bank) {
     if (!seed) return { reason: "no rank found" };
 
     if (seed.h <= PATCH_H * 0.5) {
-      const rank = { x0: seed.minX, x1: seed.maxX, y0: seed.minY, y1: seed.maxY, peak: seed.peak };
+      const rank = { x0: seed.minX, x1: seed.maxX, y0: seed.minY, y1: seed.maxY, peak: seed.peak, strong: seed.strong };
       const used = new Set([seed.id]);
       // A two-character rank ("10"): join a neighbour of the same height beside it.
       for (const shape of shapes) {
@@ -563,6 +840,7 @@ export function createReader(bank) {
           rank.y0 = Math.min(rank.y0, shape.minY);
           rank.y1 = Math.max(rank.y1, shape.maxY);
           rank.peak = Math.max(rank.peak, shape.peak);
+          rank.strong += shape.strong;
           used.add(shape.id);
         }
       }
@@ -577,10 +855,26 @@ export function createReader(bank) {
         if (!found || shape.area > found.area) found = shape;
       }
       if (found) {
-        return {
-          rank,
-          suit: { x0: found.minX, x1: found.maxX, y0: found.minY, y1: found.maxY, peak: found.peak, id: found.id },
-        };
+        const suit = { x0: found.minX, x1: found.maxX, y0: found.minY, y1: found.maxY, peak: found.peak, strong: found.strong };
+        // The stem of a spade or club can separate from its body by a hair.
+        // Without it a spade looks like a club, so take in any small shape
+        // sitting directly under the middle of the mark.
+        for (const shape of shapes) {
+          if (shape === found || used.has(shape.id)) continue;
+          const centre = (shape.minX + shape.maxX) / 2;
+          if (
+            shape.minY > found.maxY - 0.1 * found.h && shape.minY - found.maxY <= 0.2 * found.h &&
+            shape.h <= 0.45 * found.h && shape.w <= 0.7 * found.w && shape.maxY < PATCH_H - 1 &&
+            centre > found.minX + 0.2 * found.w && centre < found.maxX - 0.2 * found.w
+          ) {
+            suit.x0 = Math.min(suit.x0, shape.minX);
+            suit.x1 = Math.max(suit.x1, shape.maxX);
+            suit.y1 = Math.max(suit.y1, shape.maxY);
+            suit.peak = Math.max(suit.peak, shape.peak);
+            suit.strong += shape.strong;
+          }
+        }
+        return { rank, suit };
       }
       if (used.size > 1 || seed.h < PATCH_H * 0.28) return { reason: "no suit mark found" };
     }
@@ -600,7 +894,7 @@ export function createReader(bank) {
     }
     if (waist < 0 || narrowest > 0.6 * (total / seed.h)) return { reason: "no suit mark found" };
     const boxOf = (yFrom, yTo) => {
-      const box = { x0: PATCH_W, x1: -1, y0: PATCH_H, y1: -1, peak: 0, id: seed.id };
+      const box = { x0: PATCH_W, x1: -1, y0: PATCH_H, y1: -1, peak: 0, strong: 0 };
       for (let y = yFrom; y <= yTo; y++) {
         for (let x = seed.minX; x <= seed.maxX; x++) {
           const k = y * PATCH_W + x;
@@ -610,6 +904,7 @@ export function createReader(bank) {
           if (y < box.y0) box.y0 = y;
           if (y > box.y1) box.y1 = y;
           if (ink[k] > box.peak) box.peak = ink[k];
+          if (ink[k] >= MIN_INK) box.strong++;
         }
       }
       return box;
@@ -617,79 +912,154 @@ export function createReader(bank) {
     const rank = boxOf(seed.minY, waist - 1);
     const suit = boxOf(waist + 1, seed.maxY);
     if (rank.x1 < 0 || suit.x1 < 0 || rank.y1 - rank.y0 < 6 || suit.y1 - suit.y0 < 6) return { reason: "no suit mark found" };
-    return { rank, suit };
+    return { rank, suit, cut: true };
+  }
+
+  // One complete reading of the index patch at one ink threshold: find the
+  // rank and small suit mark, then match each. Returns { reason } when it cannot.
+  // `suitColour` overrides the red/black decision when the small mark's own
+  // colour is unclear but the large mark's is not.
+  function interpret(threshold, suitColour, isSecondLook = false) {
+    const located = locate(threshold);
+    if (located.reason) return located;
+    const { rank: rankBox, suit: suitBox } = located;
+    // A mark needs a real patch of solid ink, not a few dark specks, or it is
+    // a washed-out ghost of itself.
+    if (rankBox.strong < MIN_STRONG_PIXELS) return { reason: "rank washed out", located };
+    if (suitBox.strong < MIN_STRONG_PIXELS) return { reason: "suit mark washed out", located };
+
+    const redness = rednessOf(index, suitBox);
+    const tip = tipWidth(index, suitBox);
+    const rise = riseOf(index, suitBox);
+    resampleBox(index.ink, PATCH_W, rankBox.x0, rankBox.y0, rankBox.x1, rankBox.y1, rankShape, RANK_W, RANK_H);
+    resampleBox(index.ink, PATCH_W, suitBox.x0, suitBox.y0, suitBox.x1, suitBox.y1, suitShape, SUIT_W, SUIT_H);
+    if (!normaliseShape(rankShape) || !normaliseShape(suitShape)) return { reason: "blank shape", located };
+    if (isSecondLook) {
+      // Practically the same two shapes as the first look: same answer, no
+      // need to search the bank again.
+      if (alike(rankShape, firstRankShape) >= SAME_SHAPE && alike(suitShape, firstSuitShape) >= SAME_SHAPE) {
+        return { located, unchanged: true };
+      }
+    } else {
+      firstRankShape.set(rankShape);
+      firstSuitShape.set(suitShape);
+    }
+
+    const rank = matchRank(rankShape);
+    if (rank.value === DECOY) return { reason: "rank is not a whole character", located };
+    const allowed = colourSet(redness) || suitColour || null;
+    const suit = match(suitShape, suitBank, allowed);
+    return {
+      located, rank, suit, redness, tip, rise, coloured: Boolean(allowed),
+      card: rank.value >= 0 && suit.value >= 0 ? rank.value * 4 + suit.value : -1,
+    };
+  }
+
+  // The large suit mark lower on the card: a second, independent look at the
+  // suit. Returns { value, score, lead, colour } for the most convincing
+  // candidate shape, or null when there is none (cut off, covered, washed out).
+  function largeSuitMark(image, map) {
+    sample(lower, image, map);
+    const threshold = toInk(lower);
+    const candidates = findShapes(lower, threshold)
+      .filter(
+        (shape) =>
+          shape.minX > 0 && shape.minY > 0 && shape.maxX < LOWER_W - 1 && shape.maxY < LOWER_H - 1 &&
+          shape.h >= LOWER_H * 0.3 && shape.w >= LOWER_W * 0.18 && shape.strong >= 4 * MIN_STRONG_PIXELS
+      )
+      .sort((p, q) => q.area - p.area)
+      .slice(0, 3);
+    let best = null;
+    for (const shape of candidates) {
+      const box = { x0: shape.minX, x1: shape.maxX, y0: shape.minY, y1: shape.maxY };
+      const colour = colourSet(rednessOf(lower, box, shape.id));
+      if (!colour) continue;
+      resampleBox(lower.ink, LOWER_W, box.x0, box.y0, box.x1, box.y1, suitShape, SUIT_W, SUIT_H);
+      if (!normaliseShape(suitShape)) continue;
+      const result = match(suitShape, suitBank, colour);
+      if (result.value >= 0 && (!best || result.score > best.score)) {
+        best = { ...result, colour, tip: tipWidth(lower, box, shape.id), rise: riseOf(lower, box, shape.id) };
+      }
+    }
+    return best;
   }
 
   let lastLocated = null;
   function read(image, quad) {
     lastLocated = null;
-    sample(image, squareToQuad(quad));
-    toInk();
+    const cardWidth = Math.hypot(quad[1].x - quad[0].x, quad[1].y - quad[0].y);
+    if (cardWidth < MIN_CARD_WIDTH) return refuse("card too small in the picture");
+    const map = squareToQuad(quad);
 
-    // Ink threshold: about half of the darkest ink present, within sensible
-    // limits. If that leaves the rank and suit stuck together, try harder ones.
-    levels.fill(0);
-    for (let i = 0; i < PATCH; i++) levels[ink[i] | 0]++;
-    let darkest = 255;
-    for (let count = 0; darkest > 0; darkest--) {
-      count += levels[darkest];
-      if (count >= PATCH * 0.02) break;
-    }
-    const base = Math.min(110, Math.max(60, darkest * 0.45));
-    let located = null;
+    const big = largeSuitMark(image, map);
+    const bigSure = big && big.score >= BIG_SUIT_SCORE && big.lead >= BIG_SUIT_MARGIN;
+
+    sample(index, image, map);
+    const base = toInk(index);
+    // If the first threshold leaves the rank and suit stuck together, try harder ones.
+    let first = null;
+    let usedThreshold = base;
     for (const threshold of [base, Math.max(base + 30, 140), 185]) {
-      located = locate(threshold);
-      if (!located.reason) break;
+      first = interpret(threshold, bigSure ? big.colour : null);
+      usedThreshold = threshold;
+      if (!first.reason) break;
     }
-    lastLocated = located;
-    if (located.reason) return refuse(located.reason);
-    const { rank: rankBox, suit: suitBox } = located;
-    if (rankBox.peak < MIN_INK) return refuse("rank washed out");
-    if (suitBox.peak < MIN_INK) return refuse("suit mark washed out");
+    lastLocated = first.located || null;
+    const bigInfo = { bigSuit: bigSure ? big.value : -1, bigScore: big ? big.score : 0 };
+    if (first.reason) return refuse(first.reason, bigInfo);
 
-    // How red is the suit mark's ink?
-    let inkSum = 0, redSum = 0;
-    for (let y = suitBox.y0; y <= suitBox.y1; y++) {
-      for (let x = suitBox.x0; x <= suitBox.x1; x++) {
-        const k = y * PATCH_W + x;
-        if (mark[k] !== suitBox.id) continue;
-        inkSum += ink[k];
-        redSum += ink[k] * red[k];
-      }
-    }
-    const redness = inkSum > 0 ? redSum / inkSum : 0;
-
-    resampleBox(ink, PATCH_W, rankBox.x0, rankBox.y0, rankBox.x1, rankBox.y1, rankShape, RANK_W, RANK_H);
-    resampleBox(ink, PATCH_W, suitBox.x0, suitBox.y0, suitBox.x1, suitBox.y1, suitShape, SUIT_W, SUIT_H);
-    if (!normaliseShape(rankShape) || !normaliseShape(suitShape)) return refuse("blank shape", { redness });
-
-    const rank = match(rankShape, rankBank, null);
-    const allowed = redness > RED_SURE ? RED_SUITS : redness < BLACK_SURE ? BLACK_SUITS : null;
-    const suitMatch = match(suitShape, suitBank, allowed);
     const result = {
-      card: rank.value >= 0 && suitMatch.value >= 0 ? rank.value * 4 + suitMatch.value : -1,
+      card: first.card,
       ok: false,
       reason: "",
-      rankScore: rank.score,
-      rankLead: rank.lead,
-      suitScore: suitMatch.score,
-      suitLead: suitMatch.share,
-      redness,
+      rankScore: first.rank.score,
+      rankLead: first.rank.lead,
+      suitScore: first.suit.score,
+      suitLead: first.suit.share,
+      suitMargin: first.suit.lead,
+      redness: first.redness,
+      ...bigInfo,
     };
+    // The small mark alone is convincing only with a clear lead. When the large
+    // mark is confidently the same suit, the two together are convincing.
+    const suit = first.suit.value;
+    const smallSure = first.suit.share >= MIN_SUIT_LEAD && first.suit.lead >= MIN_SUIT_MARGIN;
+    const agrees = bigSure && big.value === suit;
+    // Clubs and spades are too alike for shape-matching alone, so the large
+    // mark also votes by its "rise". A vote for the matched suit confirms it; a
+    // vote against it means the clues disagree and the card is refused.
+    let riseVote = -1;
+    if ((suit === 0 || suit === 3) && big && big.score >= BIG_SUIT_SCORE && !Number.isNaN(big.rise)) {
+      riseVote = big.rise <= CLUB_RISE ? 0 : big.rise >= SPADE_RISE ? 3 : -1;
+    }
+    const riseFor = riseVote === suit;
+    const riseAgainst = riseVote >= 0 && riseVote !== suit;
+    // (The "tip width" below is kept for diagnosis only. It was tried as a
+    // vote and withdrawn: its club and spade ranges overlap.)
+    result.tip = first.tip;
+    result.bigTip = big ? big.tip : -1;
+    result.rise = first.rise;
+    result.bigRise = big ? big.rise : NaN;
     if (result.card < 0) result.reason = "no match";
-    else if (rank.score < MIN_SCORE) result.reason = "rank unclear";
-    else if (rank.lead < MIN_LEAD) result.reason = "rank too close to another";
-    else if (suitMatch.score < MIN_SCORE) result.reason = "suit unclear";
-    else if (suitMatch.share < MIN_SUIT_LEAD) result.reason = "suit too close to another";
-    else if (!allowed) result.reason = "cannot tell red from black";
-    else result.ok = true;
+    else if (first.rank.score < (first.located.cut ? MIN_SCORE_AFTER_CUT : MIN_SCORE)) result.reason = "rank unclear";
+    else if (first.rank.lead < MIN_LEAD) result.reason = "rank too close to another";
+    else if (first.suit.score < MIN_SCORE) result.reason = "suit unclear";
+    else if (!first.coloured) result.reason = "cannot tell red from black";
+    else if ((bigSure && !agrees) || riseAgainst) result.reason = "the clues about the suit disagree";
+    else if (!smallSure && !agrees && !riseFor) result.reason = "suit too close to another";
+    else {
+      // Second look at a lower ink threshold: the answer must not change.
+      const second = interpret(usedThreshold * SECOND_LOOK, bigSure ? big.colour : null, true);
+      if (second.reason || (!second.unchanged && second.card !== first.card)) result.reason = "reading is not stable";
+      else result.ok = true;
+    }
     return result;
   }
 
   // For test pages: a copy of the flattened corner of the card just read, and
   // where the rank and suit were found in it.
   read.snapshot = () => ({
-    width: PATCH_W, height: PATCH_H, ink: Float32Array.from(ink),
+    width: PATCH_W, height: PATCH_H, ink: Float32Array.from(index.ink),
     rank: lastLocated && lastLocated.rank, suit: lastLocated && lastLocated.suit,
   });
   return read;
@@ -699,9 +1069,9 @@ export function createReader(bank) {
 //   { quads, readings, hand, layout, detectMs, readMs, debug }
 // quads is null when no row of five cards was found; hand is the five card
 // integers left to right, or null when any card could not be read confidently.
-export function createVision(bank, { debug = false } = {}) {
+export function createVision(bank, { debug = false, exactSearch = false } = {}) {
   const detect = createDetector();
-  const read = createReader(bank);
+  const read = createReader(bank, { exactSearch });
   return function process(image) {
     const start = performance.now();
     const found = detect(image, debug);
@@ -715,9 +1085,15 @@ export function createVision(bank, { debug = false } = {}) {
       return reading;
     });
     let hand = readings.map((reading) => reading.card);
-    if (!readings.every((reading) => reading.ok) || new Set(hand).size !== 5) hand = null;
+    let note = "";
+    if (!readings.every((reading) => reading.ok)) hand = null;
+    else if (new Set(hand).size !== 5) {
+      // Every card passed, yet two came out the same: one of them is wrong.
+      hand = null;
+      note = "two cards read as the same card";
+    }
     return {
-      quads: found.quads, readings, hand, layout: found.layout,
+      quads: found.quads, readings, hand, note, layout: found.layout,
       detectMs, readMs: performance.now() - start - detectMs, debug: found.debug,
     };
   };

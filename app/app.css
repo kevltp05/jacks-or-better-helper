@@ -230,7 +230,8 @@ button.secondary {
   font-variant-numeric: tabular-nums;
 }
 
-#back {
+#back,
+#collapse {
   font: inherit;
   padding: 0.35rem 0.7rem;
   border-radius: 999px;
@@ -255,7 +256,7 @@ button.secondary {
 
 #tiles {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 0.4rem;
   margin: 0.4rem 0;
 }
@@ -317,6 +318,146 @@ button.secondary {
     justify-content: center;
   }
   .tile .card {
-    font-size: 1.2rem;
+    font-size: 1.1rem;
+  }
+  .tile .verdict {
+    font-size: 0.62rem;
+    letter-spacing: 0;
+  }
+  #tiles {
+    gap: 0.25rem;
+  }
+}
+
+/* A hand that is over: the cards are shown, with no advice. */
+#advice.finished {
+  cursor: pointer;
+}
+
+#advice.finished #headline {
+  color: var(--dim);
+}
+
+/* ---------- small window (split screen): camera view over one row of cards ---------- */
+/* Held cards are filled green; the others are dim. Nothing else is shown, so
+   the whole answer fits in one row under the camera view. */
+@media (max-height: 480px) and (max-width: 640px) {
+  #run {
+    flex-direction: column;
+  }
+  #advice {
+    width: auto;
+    display: block;
+    border-left: none;
+    border-top: 1px solid var(--line);
+    padding: 0.3rem 0.4rem calc(0.3rem + env(safe-area-inset-bottom));
+  }
+  #headline,
+  #detail,
+  .tile .verdict,
+  #speed {
+    display: none;
+  }
+  #tiles {
+    margin: 0;
+    gap: 0.3rem;
+  }
+  .tile {
+    padding: 0.15rem 0;
+  }
+  .tile .card {
+    font-size: 1.35rem;
+  }
+  .tile.hold {
+    background: var(--hold);
+    color: #04210f;
+  }
+  .tile.hold .card .red {
+    color: #8a0f18;
+  }
+  #topbar {
+    padding: 0.2rem 0.4rem;
+    font-size: 0.75rem;
+  }
+  #back {
+    padding: 0.2rem 0.5rem;
+  }
+}
+
+/* Narrow window: the speed readout drops to its own line instead of squeezing the status. */
+@media (max-width: 420px) {
+  #topbar {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+  #speed {
+    order: 3;
+    flex-basis: 100%;
+    font-size: 0.72rem;
+  }
+}
+
+/* ---------- collapsed: camera view hidden, only the answer panel ---------- */
+/* These rules come last and name #run.collapsed so they also undo the
+   small-window and sideways layouts above: collapsed always shows the full
+   panel (headline, tiles with HOLD or throw, and the detail line). */
+#run.collapsed {
+  flex-direction: column;
+}
+
+#run.collapsed #stage {
+  flex: none;
+}
+
+#run.collapsed #view {
+  display: none;
+}
+
+#run.collapsed #topbar {
+  position: static;
+  background: #000;
+}
+
+#run.collapsed #advice {
+  flex: 1;
+  width: auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  border-left: none;
+  border-top: 1px solid var(--line);
+  padding: 0.4rem 0.6rem calc(0.5rem + env(safe-area-inset-bottom));
+  overflow: hidden;
+}
+
+#run.collapsed #headline,
+#run.collapsed #detail,
+#run.collapsed .tile .verdict {
+  display: block;
+}
+
+#run.collapsed #tiles {
+  margin: 0.35rem 0;
+  gap: 0.4rem;
+}
+
+#run.collapsed .tile {
+  padding: 0.3rem 0.1rem;
+}
+
+#run.collapsed .tile.hold {
+  background: #0f3a20;
+  color: #fff;
+}
+
+#run.collapsed .tile.hold .card .red {
+  color: #ff6b6b;
+}
+
+/* Very short collapsed window: drop the detail line before anything else. */
+@media (max-height: 170px) {
+  #run.collapsed #detail {
+    display: none;
   }
 }

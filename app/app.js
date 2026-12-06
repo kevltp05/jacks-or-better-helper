@@ -2,9 +2,11 @@
 import { RANKS, HAND_NAMES, handCategory } from "../src/engine.js";
 import { createAdvisor, fullReturn } from "../src/fast.js";
 import { createVision } from "../src/vision.js";
+import { createAdviceTracker } from "./advice.js";
 
 const $ = (id) => document.getElementById(id);
 const DEMO = new URLSearchParams(location.search).has("demo"); // fake camera, for testing without one
+const DEMO_STILL = new URLSearchParams(location.search).has("still"); // demo keeps one hand on screen (for example pictures)
 
 // ---------- settings ----------
 
@@ -27,11 +29,13 @@ const DEFAULTS = {
   showNumbers: true,
   speak: false,
   steady: true,
+  hideAfterDraw: true,
+  collapsed: false, // camera view hidden, only the answer panel showing
 };
 const STORAGE_KEY = "job-helper-settings-v1";
 
 function loadSettings() {
-  const settings = structuredClone(DEFAULTS);
+  const settings = JSON.parse(JSON.stringify(DEFAULTS)); // (structuredClone is missing on older phones)
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
     if (saved && typeof saved === "object") {
@@ -40,7 +44,7 @@ function loadSettings() {
         if (Number.isInteger(value) && value >= 0 && value <= 1_000_000) settings.pays[key] = value;
       }
       if ([1, 2, 3, 4, 5].includes(saved.coins)) settings.coins = saved.coins;
-      for (const key of ["showNumbers", "speak", "steady"]) {
+      for (const key of ["showNumbers", "speak", "steady", "hideAfterDraw", "collapsed"]) {
         if (typeof saved[key] === "boolean") settings[key] = saved[key];
       }
     }
@@ -62,8 +66,8 @@ const settings = loadSettings();
 
 // Payouts for the whole bet (not per coin), indexed by engine hand category.
 // Working in whole coins keeps every figure an exact integer.
-function payArray() {
-  const { pays, coins } = settings;
+function payArray(from = settings) {
+  const { pays, coins } = from;
   const pay = new Array(10).fill(0);
   for (const [key, , category] of HANDS) pay[category] = pays[key] * coins;
   if (coins === 5) pay[9] = pays.royalMax;
@@ -113,7 +117,7 @@ function buildSetup() {
     $("coins").appendChild(button);
   }
 
-  for (const [id, key] of [["opt-numbers", "showNumbers"], ["opt-speak", "speak"], ["opt-steady", "steady"]]) {
+  for (const [id, key] of [["opt-numbers", "showNumbers"], ["opt-speak", "speak"], ["opt-steady", "steady"], ["opt-finished", "hideAfterDraw"]]) {
     $(id).addEventListener("change", () => {
       settings[key] = $(id).checked;
       saveSettings();
@@ -123,6 +127,13 @@ function buildSetup() {
   $("return-button").addEventListener("click", showReturn);
   $("start").addEventListener("click", start);
   $("back").addEventListener("click", stop);
+  $("advice").addEventListener("click", treatAsDeal);
+  $("collapse").addEventListener("click", () => {
+    settings.collapsed = !settings.collapsed;
+    saveSettings();
+    showCollapsed();
+  });
+  showCollapsed();
   showSettings();
 }
 
@@ -173,6 +184,7 @@ function showSettings() {
   $("opt-numbers").checked = settings.showNumbers;
   $("opt-speak").checked = settings.speak;
   $("opt-steady").checked = settings.steady;
+  $("opt-finished").checked = settings.hideAfterDraw;
 }
 
 function settingsChanged() {
@@ -182,6 +194,15 @@ function settingsChanged() {
   $("start").disabled = false;
   $("return-button").disabled = false;
   showError("");
+}
+
+// Collapsed: the camera view is hidden and only the answer panel shows. The
+// camera keeps running and the answer keeps updating; the status line still
+// says whether the cards are in view.
+function showCollapsed() {
+  $("run").classList.toggle("collapsed", settings.collapsed);
+  $("collapse").textContent = settings.collapsed ? "Show camera" : "Hide camera";
+  $("collapse").setAttribute("aria-pressed", String(settings.collapsed));
 }
 
 function showError(text) {
@@ -200,26 +221,18 @@ function showReturn() {
 
 // ---------- camera screen ----------
 
-const SUIT_MARKS = ["♣︎", "♦︎", "♥︎", "♠︎"];
-const CLEAR_AFTER_MS = 700; // forget the advice this long after the cards vanish
+const SUIT_MARKS = ["\u2663\uFE0E", "\u2666\uFE0E", "\u2665\uFE0E", "\u2660\uFE0E"];
+const IDLE_MESSAGE = "Point the camera at the five cards";
 
-const run = {
-  active: false,
-  stream: null,
-  process: null,
-  advisor: null,
-  ctx: null,
-  demoFrame: null,
-  wakeLock: null,
-  pendingKey: "",
-  pendingCount: 0,
-  shownKey: "",
-  shownHold: null,
-  lastSeenAt: 0,
-  times: [],
-  lastSpeedAt: 0,
-  frames: 0,
-};
+// Everything belonging to one visit to the camera screen. A fresh object is
+// made on every Start, and every callback carries the one it was started
+// with, so a callback left over from an earlier visit cannot touch a new one.
+let run = null;
+
+// The card reader and the strategy tables are slow to build, so they are kept
+// between visits and only rebuilt when the pay table changes.
+let cachedReader = null;
+let cachedAdvisor = { key: "", advisor: null };
 
 function buildTiles() {
   const tiles = $("tiles");
@@ -239,23 +252,28 @@ function cardLabel(card) {
   return `${rank}<span class="${red ? "red" : ""}">${SUIT_MARKS[suit]}</span>`;
 }
 
-function clearAdvice(message) {
-  run.shownKey = "";
-  run.shownHold = null;
-  $("headline").textContent = message;
+const sameCards = (p, q) => Boolean(p && q) && p.every((card, i) => card === q[i]);
+
+// The three things the panel can show. Each replaces the headline, the tiles,
+// the detail line and any speech together, so they can never disagree.
+function showNothing(current) {
+  current.hold = null;
+  $("advice").className = "";
+  $("headline").textContent = IDLE_MESSAGE;
   $("detail").textContent = "";
   for (const tile of $("tiles").children) {
     tile.className = "tile empty";
     tile.firstChild.textContent = "?";
     tile.lastChild.innerHTML = "&nbsp;";
   }
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
 }
 
-function showAdvice(hand) {
-  const best = run.advisor.best(hand);
-  run.shownKey = hand.join(",");
-  run.shownHold = best.hold;
+function showAdvice(current, hand) {
+  const best = current.advisor.best(hand);
+  current.hold = best.hold;
   const count = best.held.length;
+  $("advice").className = "";
   $("headline").textContent =
     count === 5 ? "KEEP ALL FIVE" : count === 0 ? "THROW ALL FIVE AWAY" : `HOLD ${count} CARD${count === 1 ? "" : "S"}`;
   [...$("tiles").children].forEach((tile, i) => {
@@ -264,34 +282,54 @@ function showAdvice(hand) {
     tile.lastChild.textContent = best.hold[i] ? "HOLD" : "throw";
   });
   const dealt = HAND_NAMES[handCategory(...hand)];
-  $("detail").textContent = settings.showNumbers
-    ? `You have: ${dealt}. Best play is worth ${(best.ev / settings.coins).toFixed(4)} coins per coin bet on average.`
+  const { coins, showNumbers, speak } = current.settings;
+  $("detail").textContent = showNumbers
+    ? `You have: ${dealt}. Best play is worth ${(best.ev / coins).toFixed(4)} coins per coin bet on average.`
     : `You have: ${dealt}.`;
-  if (settings.speak && "speechSynthesis" in window) {
+  if (speak && "speechSynthesis" in window) {
     const positions = best.hold.map((keep, i) => (keep ? i + 1 : 0)).filter(Boolean);
-    const words =
-      count === 5 ? "Keep all five" : count === 0 ? "Throw all five away" : `Hold ${positions.join(", ")}`;
+    const words = count === 5 ? "Keep all five" : count === 0 ? "Throw all five away" : `Hold ${positions.join(", ")}`;
     speechSynthesis.cancel();
     speechSynthesis.speak(new SpeechSynthesisUtterance(words));
   }
 }
 
-function drawOverlay(result, confirmed) {
+function showFinished(current, hand) {
+  current.hold = null;
+  $("advice").className = "finished";
+  $("headline").textContent = "HAND OVER";
+  [...$("tiles").children].forEach((tile, i) => {
+    tile.className = "tile";
+    tile.firstChild.innerHTML = cardLabel(hand[i]);
+    tile.lastChild.innerHTML = "&nbsp;";
+  });
+  $("detail").textContent = `Result: ${HAND_NAMES[handCategory(...hand)]}. Waiting for the next deal. Tap here if this is a new deal.`;
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
+}
+
+function render(current, state) {
+  if (state.status === "advise") showAdvice(current, state.hand);
+  else if (state.status === "finished") showFinished(current, state.hand);
+  else showNothing(current);
+}
+
+function drawOverlay(current, result, state) {
   if (!result.quads) return;
-  const { ctx } = run;
+  const { ctx } = current;
+  const matches = state.status !== "none" && sameCards(result.hand, state.hand);
   const unit = ctx.canvas.width / 320;
   ctx.lineJoin = "round";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.font = `800 ${Math.round(9 * unit)}px system-ui, Arial, sans-serif`;
   result.quads.forEach((quad, i) => {
-    const keep = confirmed && run.shownHold ? run.shownHold[i] : null;
+    const keep = matches && state.status === "advise" && current.hold ? current.hold[i] : null;
     ctx.beginPath();
     ctx.moveTo(quad[0].x, quad[0].y);
     for (let k = 1; k < 4; k++) ctx.lineTo(quad[k].x, quad[k].y);
     ctx.closePath();
     ctx.lineWidth = (keep ? 2.2 : 1) * unit;
-    ctx.strokeStyle = keep === null ? "#ffb648" : keep ? "#2fd36b" : "#8a96a1";
+    ctx.strokeStyle = keep === null ? (matches ? "#8a96a1" : "#ffb648") : keep ? "#2fd36b" : "#8a96a1";
     ctx.stroke();
     if (keep === false) {
       ctx.fillStyle = "rgba(10, 14, 18, 0.55)";
@@ -309,70 +347,70 @@ function drawOverlay(result, confirmed) {
   });
 }
 
-function handleFrame(image, now) {
-  const start = performance.now();
-  const result = run.process(image);
-  const elapsed = performance.now() - start;
+// One camera picture, already drawn on the canvas. `startedAt` is when work on
+// this picture began, so the speed shown covers copying it off the camera too.
+function handleFrame(current, image, frameId, startedAt) {
+  const result = current.process(image);
+  const now = performance.now();
+  const state = current.tracker.frame({ hand: result.hand, time: now, frameId });
+  if (state.changed) render(current, state);
 
-  let confirmed = false;
-  if (result.hand) {
-    const key = result.hand.join(",");
-    run.lastSeenAt = now;
-    if (key === run.pendingKey) run.pendingCount++;
-    else {
-      run.pendingKey = key;
-      run.pendingCount = 1;
-    }
-    if (key !== run.shownKey && run.pendingCount >= (settings.steady ? 2 : 1)) showAdvice(result.hand);
-    confirmed = key === run.shownKey;
-    $("status").textContent = "Reading five cards";
-  } else {
-    run.pendingKey = "";
-    run.pendingCount = 0;
-    $("status").textContent = result.quads ? "Cards found, not sharp enough to read yet" : "Looking for five cards…";
-    if (run.shownKey && now - run.lastSeenAt > CLEAR_AFTER_MS) clearAdvice("Point the camera at the five cards");
-  }
-  drawOverlay(result, confirmed);
+  let status;
+  if (state.status === "advise") status = "Reading five cards";
+  else if (state.status === "finished") status = "Hand finished";
+  else if (result.hand) status = "Checking…";
+  else if (!result.quads) status = "Looking for five cards…";
+  else if (result.readings.some((reading) => reading.reason === "card too small in the picture")) {
+    status = "Move closer: the cards are too small to read";
+  } else status = "Cards found, not clear enough to read";
+  $("status").textContent = status;
+  drawOverlay(current, result, state);
 
-  run.times.push(elapsed);
-  run.frames++;
-  if (now - run.lastSpeedAt > 1000) {
-    const mean = run.times.reduce((sum, value) => sum + value, 0) / run.times.length;
-    const seconds = (now - run.lastSpeedAt) / 1000;
-    $("speed").textContent = `${mean.toFixed(1)} ms per picture, ${Math.round(run.frames / seconds)} per second`;
-    run.times.length = 0;
-    run.frames = 0;
-    run.lastSpeedAt = now;
+  current.times.push(performance.now() - startedAt);
+  current.frames++;
+  if (now - current.lastSpeedAt > 1000) {
+    const mean = current.times.reduce((sum, value) => sum + value, 0) / current.times.length;
+    const seconds = (now - current.lastSpeedAt) / 1000;
+    $("speed").textContent = `${mean.toFixed(1)} ms per picture, ${Math.round(current.frames / seconds)} per second`;
+    current.times.length = 0;
+    current.frames = 0;
+    current.lastSpeedAt = now;
   }
 }
 
-function cameraLoop() {
-  if (!run.active) return;
+function cameraLoop(current, metadata) {
+  if (!current.active) return;
   const video = $("video");
   const canvas = $("view");
-  if (video.readyState >= 2 && video.videoWidth > 0) {
+  // Which picture this is. Without it, a slow camera would let the same
+  // picture be counted twice as if it were a second opinion.
+  const frameId = metadata ? (metadata.presentedFrames ?? metadata.mediaTime) : video.currentTime;
+  if (video.readyState >= 2 && video.videoWidth > 0 && frameId !== current.lastFrameId) {
+    current.lastFrameId = frameId;
+    const startedAt = performance.now();
     if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
       canvas.width = video.videoWidth;
       canvas.height = video.videoHeight;
     }
-    run.ctx.drawImage(video, 0, 0);
-    handleFrame(run.ctx.getImageData(0, 0, canvas.width, canvas.height), performance.now());
+    current.ctx.drawImage(video, 0, 0);
+    handleFrame(current, current.ctx.getImageData(0, 0, canvas.width, canvas.height), frameId, startedAt);
   }
-  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(cameraLoop);
-  else requestAnimationFrame(cameraLoop);
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback((_now, next) => cameraLoop(current, next));
+  else requestAnimationFrame(() => cameraLoop(current, null));
 }
 
-function demoLoop() {
-  if (!run.active) return;
-  const image = run.demoFrame(performance.now());
+function demoLoop(current) {
+  if (!current.active) return;
+  const startedAt = performance.now();
+  const image = current.demoFrame(startedAt);
   const canvas = $("view");
   if (canvas.width !== image.width || canvas.height !== image.height) {
     canvas.width = image.width;
     canvas.height = image.height;
   }
-  run.ctx.putImageData(image, 0, 0);
-  handleFrame(image, performance.now());
-  requestAnimationFrame(demoLoop);
+  current.ctx.putImageData(image, 0, 0);
+  handleFrame(current, image, ++current.demoCount, startedAt);
+  requestAnimationFrame(() => demoLoop(current));
 }
 
 async function makeDemoSource() {
@@ -383,7 +421,7 @@ async function makeDemoSource() {
   let options = null;
   let changeAt = 0;
   return (now) => {
-    if (now >= changeAt) {
+    if (now >= changeAt && !(DEMO_STILL && hand)) {
       const picked = new Set();
       while (picked.size < 5) picked.add(Math.floor(random() * 52));
       hand = [...picked];
@@ -391,92 +429,153 @@ async function makeDemoSource() {
       changeAt = now + 3000;
     }
     // For the first moment of each hand show card backs, as a real deal does.
-    return render(changeAt - now > 2700 ? [null, null, null, null, null] : hand, options);
+    return render(!DEMO_STILL && changeAt - now > 2700 ? [null, null, null, null, null] : hand, options);
   };
 }
 
+async function keepAwake(current) {
+  try {
+    const lock = await navigator.wakeLock?.request("screen");
+    if (!lock) return;
+    if (!current.active) {
+      lock.release().catch(() => {}); // the visit ended while the phone was deciding
+      return;
+    }
+    current.wakeLock = lock;
+    lock.addEventListener("release", () => {
+      if (current.wakeLock === lock) current.wakeLock = null;
+    });
+  } catch {
+    // Not supported or refused: the phone may dim, nothing else breaks.
+  }
+}
+
 async function start() {
+  if (run || $("setup").inert) return;
   showError("");
-  $("start").disabled = true;
+  // One fixed copy of the options for the whole visit, and the options screen
+  // is frozen while the camera starts, so the strategy, the coins shown and
+  // the other choices can never come from two different moments.
+  const chosen = JSON.parse(JSON.stringify(settings));
+  const pay = payArray(chosen);
+  $("setup").inert = true;
   $("start").textContent = "Getting ready…";
+  const current = {
+    active: false, settings: chosen, process: null, advisor: null, tracker: null, ctx: null,
+    stream: null, wakeLock: null, timer: null, hold: null, demoFrame: null, demoCount: 0,
+    lastFrameId: null, times: [], frames: 0, lastSpeedAt: 0,
+  };
   try {
     if (!DEMO && !navigator.mediaDevices?.getUserMedia) {
       throw new Error(
         window.isSecureContext
           ? "This browser cannot use the camera."
-          : "The camera only works on a secure page. Open the https link shown by the server on this phone."
+          : "The camera only works on a secure page. Open the app from its https address."
       );
     }
-    const templates = await (await fetch("templates.json", { cache: "no-store" })).json();
-    run.process = createVision(templates);
+    if (!cachedReader) {
+      const templates = await (await fetch("templates.json", { cache: "no-store" })).json();
+      cachedReader = createVision(templates);
+    }
+    current.process = cachedReader;
     await new Promise((resolve) => setTimeout(resolve, 30)); // let "Getting ready" paint
-    run.advisor = createAdvisor(payArray());
-    run.ctx = $("view").getContext("2d", { willReadFrequently: true });
+    const key = pay.join(",");
+    if (cachedAdvisor.key !== key) cachedAdvisor = { key, advisor: createAdvisor(pay) };
+    current.advisor = cachedAdvisor.advisor;
+    current.tracker = createAdviceTracker({
+      confirmFrames: chosen.steady ? 2 : 1,
+      hideAfterDraw: chosen.hideAfterDraw,
+      keepsAll: (hand) => current.advisor.best(hand).held.length === 5,
+    });
+    current.ctx = $("view").getContext("2d", { willReadFrequently: true });
 
     if (DEMO) {
-      run.demoFrame = await makeDemoSource();
+      current.demoFrame = await makeDemoSource();
     } else {
-      run.stream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
-      });
-      $("video").srcObject = run.stream;
-      await $("video").play();
+      try {
+        current.stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        });
+      } catch (error) {
+        const denied = error && (error.name === "NotAllowedError" || error.name === "SecurityError");
+        throw new Error(
+          denied
+            ? "The camera was blocked. Allow camera access for this page in the browser, then press Start again."
+            : error && error.name === "NotFoundError"
+              ? "No camera was found on this device."
+              : `The camera could not be started (${(error && error.message) || error}).`
+        );
+      }
     }
 
+    // Show the camera screen before asking the video to play: some phones
+    // will not play a video that is inside a hidden part of the page.
     $("setup").hidden = true;
     $("run").hidden = false;
     buildTiles();
-    clearAdvice("Point the camera at the five cards");
-    run.active = true;
-    run.pendingKey = "";
-    run.pendingCount = 0;
-    run.lastSpeedAt = performance.now();
-    try {
-      run.wakeLock = await navigator.wakeLock?.request("screen"); // keep the phone from sleeping
-    } catch {
-      // Not supported or refused: the phone may dim, nothing else breaks.
+    showNothing(current);
+    $("status").textContent = "Starting the camera…";
+    $("speed").textContent = "";
+    if (!DEMO) {
+      $("video").srcObject = current.stream;
+      await $("video").play();
     }
-    if (DEMO) demoLoop();
-    else cameraLoop();
+
+    current.active = true;
+    current.lastSpeedAt = performance.now();
+    run = current;
+    // Advice must expire even if the camera stops sending pictures.
+    current.timer = setInterval(() => {
+      if (!current.active) return;
+      const state = current.tracker.tick(performance.now());
+      if (state.changed) render(current, state);
+    }, 150);
+    keepAwake(current);
+    if (DEMO) demoLoop(current);
+    else cameraLoop(current, null);
   } catch (error) {
-    const denied = error && (error.name === "NotAllowedError" || error.name === "SecurityError");
-    showError(
-      denied
-        ? "The camera was blocked. Allow camera access for this page in the browser, then press Start again."
-        : error.name === "NotFoundError"
-          ? "No camera was found on this device."
-          : error.message || String(error)
-    );
-    stop();
+    endVisit(current);
+    showError((error && error.message) || String(error));
   } finally {
-    $("start").disabled = false;
+    $("setup").inert = false;
     $("start").textContent = "Start camera";
   }
 }
 
-function stop() {
-  run.active = false;
-  if (run.stream) {
-    for (const track of run.stream.getTracks()) track.stop();
-    run.stream = null;
-  }
+function endVisit(current) {
+  current.active = false;
+  if (current.timer) clearInterval(current.timer);
+  if (current.stream) for (const track of current.stream.getTracks()) track.stop();
+  current.stream = null;
+  current.wakeLock?.release?.().catch(() => {});
+  current.wakeLock = null;
+  if (run === current) run = null;
   $("video").srcObject = null;
-  run.wakeLock?.release?.().catch(() => {});
-  run.wakeLock = null;
   if ("speechSynthesis" in window) speechSynthesis.cancel();
   $("run").hidden = true;
   $("setup").hidden = false;
 }
 
-// A phone pauses the camera when the page is hidden; pick up cleanly on return.
-document.addEventListener("visibilitychange", async () => {
-  if (document.visibilityState === "visible" && run.active) {
-    try {
-      run.wakeLock = await navigator.wakeLock?.request("screen");
-    } catch {
-      // ignore
-    }
+function stop() {
+  if (run) endVisit(run);
+}
+
+// The user overrules "hand over": treat the cards on screen as a new deal.
+function treatAsDeal() {
+  if (!run) return;
+  const state = run.tracker.treatAsDeal(performance.now());
+  if (state.changed) render(run, state);
+}
+
+// A phone pauses the camera and drops the keep-awake request when the page is
+// hidden. On return, forget what was on screen and ask to stay awake again.
+document.addEventListener("visibilitychange", () => {
+  if (!run) return;
+  if (document.visibilityState === "visible") {
+    keepAwake(run);
+  } else {
+    render(run, run.tracker.reset());
   }
 });
 
@@ -495,7 +594,11 @@ async function keepOnDevice() {
   }
   try {
     await navigator.serviceWorker.register("sw.js");
-    const registration = await navigator.serviceWorker.ready;
+    // "ready" never settles if saving the files failed, so give it a time limit.
+    const registration = await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("timed out")), 15000)),
+    ]);
     navigator.serviceWorker.addEventListener("message", (event) => {
       if (!event.data || typeof event.data.saved !== "boolean") return;
       out.textContent = event.data.saved

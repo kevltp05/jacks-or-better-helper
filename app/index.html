@@ -57,6 +57,10 @@
           <input type="checkbox" id="opt-steady" /> Double-check each reading
           <small>(waits for two matching camera pictures; a little slower, fewer mistakes)</small>
         </label>
+        <label class="check">
+          <input type="checkbox" id="opt-finished" /> Hide advice once the hand is over
+          <small>(after the draw it shows "hand over" instead; tap it if it is really a new deal)</small>
+        </label>
       </section>
 
       <section>
@@ -77,6 +81,7 @@
         <div id="topbar">
           <span id="status">Getting ready…</span>
           <span id="speed"></span>
+          <button type="button" id="collapse" aria-pressed="false">Hide camera</button>
           <button type="button" id="back">Options</button>
         </div>
       </div>
