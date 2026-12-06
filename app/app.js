@@ -31,6 +31,7 @@ const DEFAULTS = {
   steady: true,
   hideAfterDraw: true,
   collapsed: false, // camera view hidden, only the answer panel showing
+  sideways: false, // hold the app sideways even when the phone's auto-rotate is off
 };
 const STORAGE_KEY = "job-helper-settings-v1";
 
@@ -43,7 +44,7 @@ function loadSettings() {
         const value = saved.pays?.[key];
         if (Number.isInteger(value) && value >= 0 && value <= 1_000_000) settings.pays[key] = value;
       }
-      for (const key of ["showNumbers", "speak", "steady", "hideAfterDraw", "collapsed"]) {
+      for (const key of ["showNumbers", "speak", "steady", "hideAfterDraw", "collapsed", "sideways"]) {
         if (typeof saved[key] === "boolean") settings[key] = saved[key];
       }
     }
@@ -120,6 +121,8 @@ function buildSetup() {
   $("start").addEventListener("click", start);
   $("back").addEventListener("click", stop);
   $("advice").addEventListener("click", treatAsDeal);
+  $("turn").hidden = !CAN_TURN;
+  $("turn").addEventListener("click", turn);
   $("collapse").addEventListener("click", () => {
     settings.collapsed = !settings.collapsed;
     saveSettings();
@@ -191,6 +194,88 @@ function showCollapsed() {
   $("collapse").textContent = settings.collapsed ? "Show camera" : "Hide camera";
   $("collapse").setAttribute("aria-pressed", String(settings.collapsed));
 }
+
+// ---------- turning the screen ----------
+// A phone turns the page by itself when its "Auto rotate" switch is on. The
+// Turn button is for when that switch is off: it asks the phone to hold the
+// app sideways. Phones allow that for an installed app, and otherwise only for
+// a page shown full screen, so full screen is the second thing tried.
+const CAN_TURN =
+  Boolean(screen.orientation && screen.orientation.lock) &&
+  (matchMedia("(pointer: coarse)").matches || new URLSearchParams(location.search).has("turn"));
+let turned = false; // the app is being held sideways right now
+let wentFullScreen = false; // ...and had to go full screen to be allowed to
+let noticeUntil = 0; // a message in the status line stays until this time
+
+// A browser that neither agrees nor refuses must not leave the button hanging.
+const within = (promise, ms) =>
+  Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error("no answer")), ms))]);
+
+async function holdSideways() {
+  try {
+    await within(screen.orientation.lock("landscape"), 2000);
+    return true;
+  } catch {
+    // Not allowed as an ordinary page: try again full screen.
+  }
+  try {
+    if (!document.fullscreenElement) {
+      await within(document.documentElement.requestFullscreen(), 2000);
+      wentFullScreen = true;
+    }
+    await within(screen.orientation.lock("landscape"), 2000);
+    return true;
+  } catch {
+    wentFullScreen = wentFullScreen || Boolean(document.fullscreenElement);
+    letGoOfScreen();
+    return false;
+  }
+}
+
+// Back to following the phone.
+function letGoOfScreen() {
+  try {
+    screen.orientation.unlock();
+  } catch {
+    // Nothing was being held.
+  }
+  if (wentFullScreen && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  wentFullScreen = false;
+  turned = false;
+  showTurned();
+}
+
+function showTurned() {
+  $("turn").setAttribute("aria-pressed", String(turned));
+  $("turn").textContent = turned ? "Turn back" : "Turn";
+}
+
+async function turn() {
+  if (turned) {
+    settings.sideways = false;
+    saveSettings();
+    letGoOfScreen();
+    return;
+  }
+  turned = await holdSideways();
+  showTurned();
+  if (turned) {
+    settings.sideways = true;
+    saveSettings();
+  } else {
+    $("status").textContent = "Could not turn. Switch on the phone's Auto rotate, then turn the phone.";
+    noticeUntil = performance.now() + 6000;
+  }
+}
+
+// Leaving full screen (the back gesture) also lets go of the screen.
+document.addEventListener("fullscreenchange", () => {
+  if (!document.fullscreenElement && wentFullScreen) {
+    wentFullScreen = false;
+    turned = false;
+    showTurned();
+  }
+});
 
 function showError(text) {
   $("setup-error").textContent = text;
@@ -364,7 +449,7 @@ function handleFrame(current, image, frameId, startedAt) {
   else if (result.readings.some((reading) => reading.reason === "card too small in the picture")) {
     status = "Move closer: the cards are too small to read";
   } else status = "Cards found, not clear enough to read";
-  $("status").textContent = status;
+  if (now >= noticeUntil) $("status").textContent = status;
   drawOverlay(current, result, state);
 
   current.times.push(performance.now() - startedAt);
@@ -544,10 +629,12 @@ async function start() {
       if (state.changed) {
         render(current, state);
         // The status line must not go on describing cards that were just cleared.
-        $("status").textContent = "Looking for five cards…";
+        if (performance.now() >= noticeUntil) $("status").textContent = "Looking for five cards…";
       }
     }, 150);
     keepAwake(current);
+    // Sideways last time: ask again, quietly. If the phone refuses, the Turn button is still there.
+    if (CAN_TURN && chosen.sideways) holdSideways().then((ok) => { turned = ok && current.active; showTurned(); if (ok && !current.active) letGoOfScreen(); });
     if (DEMO) demoLoop(current);
     else cameraLoop(current, null);
   } catch (error) {
@@ -567,6 +654,7 @@ function endVisit(current) {
   current.wakeLock?.release?.().catch(() => {});
   current.wakeLock = null;
   if (run === current) run = null;
+  if (turned) letGoOfScreen();
   $("video").srcObject = null;
   if ("speechSynthesis" in window) speechSynthesis.cancel();
   $("run").hidden = true;
@@ -609,12 +697,30 @@ async function keepOnDevice() {
     return;
   }
   try {
-    await navigator.serviceWorker.register("sw.js");
-    // "ready" never settles if saving the files failed, so give it a time limit.
-    const registration = await Promise.race([
-      navigator.serviceWorker.ready,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("timed out")), 15000)),
-    ]);
+    const registered = await navigator.serviceWorker.register("sw.js");
+    // A first visit, or a new version: the files are being downloaded and
+    // saved now. That can take a while on a slow connection, so wait for the
+    // browser to say it finished or failed instead of guessing from a clock.
+    const saving = registered.installing;
+    if (saving) {
+      if (!registered.active) out.textContent = "Saving a copy on this device… keep this page open for a moment.";
+      try {
+        await new Promise((resolve, reject) => {
+          const check = () => {
+            if (saving.state === "installed" || saving.state === "activating" || saving.state === "activated") resolve();
+            else if (saving.state === "redundant") reject(new Error("download failed"));
+          };
+          saving.addEventListener("statechange", check);
+          check();
+        });
+      } catch {
+        if (!registered.active) {
+          out.textContent = "Could not save a copy on this device: a file did not finish downloading. Check the connection and reload this page.";
+          return;
+        }
+      }
+    }
+    const registration = await navigator.serviceWorker.ready;
     navigator.serviceWorker.addEventListener("message", (event) => {
       if (!event.data || typeof event.data.saved !== "boolean") return;
       out.textContent = event.data.saved

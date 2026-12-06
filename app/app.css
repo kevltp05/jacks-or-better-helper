@@ -231,7 +231,8 @@ button.secondary {
 }
 
 #back,
-#collapse {
+#collapse,
+#turn {
   font: inherit;
   padding: 0.35rem 0.7rem;
   border-radius: 999px;
@@ -382,6 +383,10 @@ button.secondary {
   #back {
     padding: 0.2rem 0.5rem;
   }
+  /* A window sharing the screen cannot be turned by the app. */
+  #turn {
+    display: none;
+  }
 }
 
 /* Narrow window: the speed readout drops to its own line instead of squeezing the status. */
@@ -389,6 +394,12 @@ button.secondary {
   #topbar {
     flex-wrap: wrap;
     row-gap: 0;
+    column-gap: 0.4rem;
+  }
+  #back,
+  #collapse,
+  #turn {
+    padding: 0.35rem 0.55rem;
   }
   #speed {
     order: 3;

@@ -7,7 +7,7 @@
 // (scripts/build-site.js), so when any file changes this file changes too. The
 // browser notices on the next visit with a connection, saves a complete new
 // copy, and switches to it - never a mix of old and new files.
-const VERSION = "18c67f1baa";
+const VERSION = "18d3146af1";
 const CACHE = `job-helper-${VERSION}`;
 
 // Everything the app needs to run. Paths are relative to this file.
