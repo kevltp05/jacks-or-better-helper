@@ -1,0 +1,15 @@
+{
+  "name": "Jacks or Better helper",
+  "short_name": "JoB helper",
+  "description": "Reads five video poker cards with the camera and shows which to hold.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#101418",
+  "theme_color": "#101418",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}

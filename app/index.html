@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#101418" />
+    <title>Jacks or Better helper</title>
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" href="icon-192.png" />
+    <link rel="apple-touch-icon" href="icon-180.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="JoB helper" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <!-- ---------- startup screen ---------- -->
+    <main id="setup">
+      <h1>Jacks or Better helper</h1>
+      <p class="lead">Set this to match the machine, then point the camera at the five cards.</p>
+      <p class="hint">
+        Made for practising at home. Using a device to help you play inside a casino is against the law in
+        some places.
+      </p>
+
+      <section>
+        <h2>What the machine pays</h2>
+        <p class="hint">
+          Machines are named by what a full house and a flush pay for one coin. Pick one, or type the
+          numbers from the machine's pay table.
+        </p>
+        <div id="presets" class="chips" role="group" aria-label="Common pay tables"></div>
+        <table id="pays">
+          <thead>
+            <tr><th>Hand</th><th>Pays for 1 coin</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <label class="row">
+          <span>Royal flush with 5 coins bet <small>(total paid)</small></span>
+          <input id="royal-max" type="number" inputmode="numeric" min="0" step="1" />
+        </label>
+      </section>
+
+      <section>
+        <h2>Coins you bet each hand</h2>
+        <div id="coins" class="chips" role="group" aria-label="Coins bet"></div>
+        <p class="hint" id="coins-hint"></p>
+      </section>
+
+      <section>
+        <h2>Options</h2>
+        <label class="check"><input type="checkbox" id="opt-numbers" /> Show the average payout of the best play</label>
+        <label class="check"><input type="checkbox" id="opt-speak" /> Say the answer out loud</label>
+        <label class="check">
+          <input type="checkbox" id="opt-steady" /> Double-check each reading
+          <small>(waits for two matching camera pictures; a little slower, fewer mistakes)</small>
+        </label>
+      </section>
+
+      <section>
+        <button type="button" id="return-button" class="secondary">Work out this machine's long-run return</button>
+        <p id="return-out" class="hint" aria-live="polite"></p>
+      </section>
+
+      <p id="offline-status" class="hint" aria-live="polite"></p>
+      <p id="setup-error" class="error" role="alert" hidden></p>
+      <button type="button" id="start" class="primary">Start camera</button>
+    </main>
+
+    <!-- ---------- camera screen ---------- -->
+    <main id="run" hidden>
+      <div id="stage">
+        <video id="video" playsinline muted></video>
+        <canvas id="view"></canvas>
+        <div id="topbar">
+          <span id="status">Getting ready…</span>
+          <span id="speed"></span>
+          <button type="button" id="back">Options</button>
+        </div>
+      </div>
+      <div id="advice" aria-live="polite">
+        <div id="headline">Point the camera at the five cards</div>
+        <div id="tiles"></div>
+        <div id="detail"></div>
+      </div>
+    </main>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

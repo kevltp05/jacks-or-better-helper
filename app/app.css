@@ -1,0 +1,322 @@
+:root {
+  --bg: #101418;
+  --panel: #1a2128;
+  --line: #2f3a45;
+  --ink: #eef2f5;
+  --dim: #9aa7b3;
+  --hold: #2fd36b;
+  --toss: #5b6772;
+  --warn: #ffb648;
+  --accent: #ffc94a;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* ---------- startup screen ---------- */
+#setup {
+  max-width: 34rem;
+  margin: 0 auto;
+  padding: 1rem 1rem calc(1.5rem + env(safe-area-inset-bottom));
+}
+
+h1 {
+  font-size: 1.5rem;
+  margin: 0.5rem 0 0.25rem;
+}
+
+h2 {
+  font-size: 1.05rem;
+  margin: 0 0 0.4rem;
+  color: var(--accent);
+}
+
+.lead {
+  margin: 0 0 1rem;
+  color: var(--dim);
+}
+
+section {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  padding: 0.9rem;
+  margin-bottom: 0.9rem;
+}
+
+.hint {
+  color: var(--dim);
+  font-size: 0.9rem;
+  margin: 0.3rem 0 0.6rem;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.6rem;
+}
+
+.chips button {
+  font: inherit;
+  min-width: 3.2rem;
+  padding: 0.55rem 0.8rem;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: #232c35;
+  color: var(--ink);
+}
+
+.chips button[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #1b1500;
+  font-weight: 700;
+}
+
+#pays {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+#pays th {
+  text-align: left;
+  font-weight: 600;
+  font-size: 0.85rem;
+  color: var(--dim);
+  padding: 0.2rem 0;
+}
+
+#pays td {
+  padding: 0.2rem 0;
+}
+
+#pays td:last-child,
+#pays th:last-child {
+  text-align: right;
+}
+
+input[type="number"] {
+  font: inherit;
+  width: 6.5rem;
+  padding: 0.45rem 0.5rem;
+  text-align: right;
+  border-radius: 0.5rem;
+  border: 1px solid var(--line);
+  background: #0e1317;
+  color: var(--ink);
+}
+
+.row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.5rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--line);
+}
+
+.check {
+  display: block;
+  padding: 0.45rem 0;
+}
+
+.check input {
+  width: 1.2rem;
+  height: 1.2rem;
+  vertical-align: -0.2rem;
+  margin-right: 0.5rem;
+}
+
+small {
+  color: var(--dim);
+}
+
+button.primary,
+button.secondary {
+  font: inherit;
+  width: 100%;
+  padding: 0.9rem;
+  border-radius: 0.75rem;
+  border: none;
+}
+
+button.primary {
+  background: var(--hold);
+  color: #04210f;
+  font-weight: 800;
+  font-size: 1.15rem;
+}
+
+button.secondary {
+  background: #232c35;
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+
+.error {
+  color: #ff8d80;
+  background: #3a1512;
+  border-radius: 0.5rem;
+  padding: 0.7rem;
+}
+
+/* ---------- camera screen ---------- */
+#run {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: #000;
+}
+
+#stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+/* The video only feeds the canvas; it must stay "visible" for phones to keep it playing. */
+#video {
+  position: absolute;
+  width: 2px;
+  height: 2px;
+  opacity: 0.01;
+  pointer-events: none;
+}
+
+#view {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+#topbar {
+  position: absolute;
+  top: env(safe-area-inset-top);
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.4rem 0.6rem;
+  font-size: 0.85rem;
+  background: linear-gradient(#000a, #0000);
+}
+
+#status {
+  flex: 1;
+}
+
+#speed {
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+#back {
+  font: inherit;
+  padding: 0.35rem 0.7rem;
+  border-radius: 999px;
+  border: 1px solid #fff5;
+  background: #0008;
+  color: #fff;
+}
+
+#advice {
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  padding: 0.5rem 0.6rem calc(0.6rem + env(safe-area-inset-bottom));
+  text-align: center;
+}
+
+#headline {
+  font-size: 1.25rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  min-height: 1.6rem;
+}
+
+#tiles {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 0.4rem;
+  margin: 0.4rem 0;
+}
+
+.tile {
+  border-radius: 0.6rem;
+  padding: 0.35rem 0.1rem;
+  background: #232c35;
+  border: 2px solid var(--toss);
+  color: var(--dim);
+}
+
+.tile .card {
+  font-size: 1.5rem;
+  font-weight: 800;
+  line-height: 1.15;
+}
+
+.tile .card .red {
+  color: #ff6b6b;
+}
+
+.tile .verdict {
+  font-size: 0.8rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+}
+
+.tile.hold {
+  background: #0f3a20;
+  border-color: var(--hold);
+  color: #fff;
+}
+
+.tile.hold .verdict {
+  color: var(--hold);
+}
+
+.tile.empty .card {
+  opacity: 0.25;
+}
+
+#detail {
+  color: var(--dim);
+  font-size: 0.9rem;
+  min-height: 1.2rem;
+}
+
+@media (orientation: landscape) and (max-height: 520px) {
+  #run {
+    flex-direction: row;
+  }
+  #advice {
+    width: 34%;
+    border-top: none;
+    border-left: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .tile .card {
+    font-size: 1.2rem;
+  }
+}
