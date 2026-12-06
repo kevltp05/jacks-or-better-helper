@@ -444,7 +444,9 @@ function coarsen(shape, out) {
   return true;
 }
 
-export function createReader(bank, { exactSearch = false } = {}) {
+// With capture on, every reading also carries the raw shapes it was made from
+// (reading.shapes), for building training data. Off in the app.
+export function createReader(bank, { exactSearch = false, capture = false } = {}) {
   if (
     !bank || bank.version !== TEMPLATE_VERSION ||
     bank.rankW !== RANK_W || bank.rankH !== RANK_H || bank.suitW !== SUIT_W || bank.suitH !== SUIT_H ||
@@ -933,6 +935,12 @@ export function createReader(bank, { exactSearch = false } = {}) {
     const rise = riseOf(index, suitBox);
     resampleBox(index.ink, PATCH_W, rankBox.x0, rankBox.y0, rankBox.x1, rankBox.y1, rankShape, RANK_W, RANK_H);
     resampleBox(index.ink, PATCH_W, suitBox.x0, suitBox.y0, suitBox.x1, suitBox.y1, suitShape, SUIT_W, SUIT_H);
+    if (captured && !isSecondLook && !captured.rank) {
+      captured.rank = toBytes(rankShape);
+      captured.suit = toBytes(suitShape);
+      captured.redness = redness;
+      captured.cut = Boolean(located.cut);
+    }
     if (!normaliseShape(rankShape) || !normaliseShape(suitShape)) return { reason: "blank shape", located };
     if (isSecondLook) {
       // Practically the same two shapes as the first look: same answer, no
@@ -975,18 +983,35 @@ export function createReader(bank, { exactSearch = false } = {}) {
       const colour = colourSet(rednessOf(lower, box, shape.id));
       if (!colour) continue;
       resampleBox(lower.ink, LOWER_W, box.x0, box.y0, box.x1, box.y1, suitShape, SUIT_W, SUIT_H);
+      const raw = captured ? toBytes(suitShape) : null;
       if (!normaliseShape(suitShape)) continue;
       const result = match(suitShape, suitBank, colour);
       if (result.value >= 0 && (!best || result.score > best.score)) {
+        if (captured) {
+          captured.big = raw;
+          captured.bigRedness = rednessOf(lower, box, shape.id);
+        }
         best = { ...result, colour, tip: tipWidth(lower, box, shape.id), rise: riseOf(lower, box, shape.id) };
       }
     }
     return best;
   }
 
+  // Raw shapes (ink 0..255, before normalising) from the first look at the card
+  // being read; only filled when capture is on.
+  let captured = null;
+  const toBytes = (shape) => Uint8Array.from(shape, (value) => (value < 0 ? 0 : value > 255 ? 255 : Math.round(value)));
+
   let lastLocated = null;
   function read(image, quad) {
     lastLocated = null;
+    captured = capture ? { rank: null, suit: null, big: null, redness: 0, bigRedness: 0, cut: false } : null;
+    const reading = readCard(image, quad);
+    if (captured && captured.rank) reading.shapes = captured;
+    return reading;
+  }
+
+  function readCard(image, quad) {
     const cardWidth = Math.hypot(quad[1].x - quad[0].x, quad[1].y - quad[0].y);
     if (cardWidth < MIN_CARD_WIDTH) return refuse("card too small in the picture");
     const map = squareToQuad(quad);
@@ -1050,7 +1075,11 @@ export function createReader(bank, { exactSearch = false } = {}) {
     else {
       // Second look at a lower ink threshold: the answer must not change.
       const second = interpret(usedThreshold * SECOND_LOOK, bigSure ? big.colour : null, true);
-      if (second.reason || (!second.unchanged && second.card !== first.card)) result.reason = "reading is not stable";
+      if (second.reason || (!second.unchanged && second.card !== first.card)) {
+        result.reason = "reading is not stable";
+        // For diagnosis: what the second look said.
+        result.secondLook = second.reason || "a different card";
+      }
       else result.ok = true;
     }
     return result;
@@ -1069,9 +1098,9 @@ export function createReader(bank, { exactSearch = false } = {}) {
 //   { quads, readings, hand, layout, detectMs, readMs, debug }
 // quads is null when no row of five cards was found; hand is the five card
 // integers left to right, or null when any card could not be read confidently.
-export function createVision(bank, { debug = false, exactSearch = false } = {}) {
+export function createVision(bank, { debug = false, exactSearch = false, capture = false } = {}) {
   const detect = createDetector();
-  const read = createReader(bank, { exactSearch });
+  const read = createReader(bank, { exactSearch, capture });
   return function process(image) {
     const start = performance.now();
     const found = detect(image, debug);

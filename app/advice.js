@@ -17,6 +17,12 @@
 //     the player held it and this is the finished hand. When that cannot be
 //     told (the player threw all five away, or kept all five) the app shows
 //     advice rather than risk hiding it on a real deal.
+//  5. What the screen says outranks that inference. If a label on the screen
+//     shows it is not a decision moment ("blocked": DEAL, GAME OVER, a
+//     double-up banner) there is no advice; if it shows the machine is waiting
+//     ("waiting": DRAW) the hand is a deal. When no label can be read
+//     ("unknown"), rule 4 applies. A tap by the user overrules a "blocked" for
+//     that one hand.
 
 const sameCards = (p, q) => p.length === q.length && p.every((card, i) => card === q[i]);
 
@@ -38,6 +44,7 @@ export function createAdviceTracker({
   let pending = null; // { hand, count } being confirmed
   let lastFrameId = null;
   let lastAgreeAt = 0;
+  let overruled = null; // the hand the user said is a deal, whatever the screen says
 
   const view = (changed) => ({
     status: !shown ? "none" : shown.kind === "deal" ? "advise" : "finished",
@@ -45,9 +52,18 @@ export function createAdviceTracker({
     changed,
   });
 
-  function confirm(hand, time) {
+  // What the screen label says about this hand, or null when it says nothing.
+  const kindFromPhase = (hand, phase) => {
+    if (phase === "blocked") return overruled && sameCards(overruled, hand) ? "deal" : "result";
+    return phase === "waiting" ? "deal" : null;
+  };
+
+  function confirm(hand, time, phase) {
     let kind = "deal";
-    if (previous && sameCards(previous.hand, hand)) {
+    const told = kindFromPhase(hand, phase);
+    if (told) {
+      kind = told;
+    } else if (previous && sameCards(previous.hand, hand)) {
       kind = previous.kind; // the same cards back after a blur: nothing has happened
     } else if (
       hideAfterDraw && previous && previous.kind === "deal" && !previous.keptAll &&
@@ -63,8 +79,10 @@ export function createAdviceTracker({
 
   return {
     // One camera picture. `hand` is five card numbers, or null when the reader
-    // refused. `frameId` identifies the picture; repeats are ignored.
-    frame({ hand, time, frameId }) {
+    // refused. `frameId` identifies the picture; repeats are ignored. `phase`
+    // is what the screen labels say ("waiting", "blocked", "unknown" or left
+    // out when they were not read for this picture).
+    frame({ hand, time, frameId, phase }) {
       if (frameId !== undefined && frameId !== null) {
         if (frameId === lastFrameId) return view(false);
         lastFrameId = frameId;
@@ -80,6 +98,13 @@ export function createAdviceTracker({
       if (shown && sameCards(shown.hand, hand)) {
         lastAgreeAt = time;
         pending = null;
+        // The same cards, but the screen now says something different about them.
+        const told = kindFromPhase(hand, phase);
+        if (told && told !== shown.kind) {
+          shown = { hand: shown.hand, kind: told };
+          previous = { hand: shown.hand, kind: told, time, keptAll: told === "deal" ? Boolean(keepsAll(hand)) : false };
+          return view(true);
+        }
         return view(false);
       }
       // A confident reading that is not what is on display.
@@ -91,7 +116,7 @@ export function createAdviceTracker({
       if (pending && sameCards(pending.hand, hand)) pending.count++;
       else pending = { hand: hand.slice(), count: 1 };
       if (pending.count >= confirmFrames) {
-        confirm(pending.hand, time);
+        confirm(pending.hand, time, phase);
         changed = true;
       }
       return view(changed);
@@ -110,6 +135,7 @@ export function createAdviceTracker({
     // The user says the hand marked "finished" is really a new deal.
     treatAsDeal(time) {
       if (!shown || shown.kind === "deal") return view(false);
+      overruled = shown.hand;
       shown = { hand: shown.hand, kind: "deal" };
       previous = { hand: shown.hand, kind: "deal", time, keptAll: Boolean(keepsAll(shown.hand)) };
       return view(true);
@@ -120,6 +146,7 @@ export function createAdviceTracker({
       previous = null;
       pending = null;
       lastFrameId = null;
+      overruled = null;
       return view(true);
     },
   };

@@ -28,7 +28,8 @@
         <h2>What the machine pays</h2>
         <p class="hint">
           Machines are named by what a full house and a flush pay for one coin. Pick one, or type the
-          numbers from the machine's pay table.
+          numbers from the first column of the machine's pay table. Advice is always for the maximum
+          bet of five coins.
         </p>
         <div id="presets" class="chips" role="group" aria-label="Common pay tables"></div>
         <table id="pays">
@@ -38,15 +39,9 @@
           <tbody></tbody>
         </table>
         <label class="row">
-          <span>Royal flush with 5 coins bet <small>(total paid)</small></span>
+          <span>Royal flush <small>(total paid at the maximum bet of 5 coins)</small></span>
           <input id="royal-max" type="number" inputmode="numeric" min="0" step="1" />
         </label>
-      </section>
-
-      <section>
-        <h2>Coins you bet each hand</h2>
-        <div id="coins" class="chips" role="group" aria-label="Coins bet"></div>
-        <p class="hint" id="coins-hint"></p>
       </section>
 
       <section>

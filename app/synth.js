@@ -38,7 +38,7 @@ export function makeRandom(seed) {
 
 // Draws the practice screen the way sim/ lays it out: blue screen, yellow pay
 // table with a red bet column, hand name, HELD above kept cards, meters, buttons.
-function drawMonitor(ctx, images, hand, held, glare) {
+function drawMonitor(ctx, images, hand, held, glare, finished) {
   ctx.fillStyle = "#0b1fd1";
   ctx.fillRect(0, 0, MON_W, MON_H);
 
@@ -114,17 +114,26 @@ function drawMonitor(ctx, images, hand, held, glare) {
   ctx.textAlign = "center";
   ctx.fillStyle = "#ffffff";
   ctx.fillText("BET 5", MON_W / 2, 532);
-  ctx.fillStyle = "#8c8a80";
+  // Buttons and status line, as the practice game shows them: DRAW while the
+  // game waits for holds, DEAL and GAME OVER once the hand is finished.
+  ctx.fillStyle = finished ? "#f6d21a" : "#8c8a80";
   ctx.fillRect(300, 562, 166, 40);
   ctx.fillRect(480, 562, 166, 40);
   ctx.fillStyle = "#f6d21a";
   ctx.fillRect(660, 562, 166, 40);
+  ctx.font = "900 19px Arial";
+  ctx.textAlign = "center";
+  ctx.fillStyle = finished ? "#101a6b" : "#3b3b38";
+  ctx.fillText("BET ONE", 383, 583);
+  ctx.fillText("BET MAX", 563, 583);
+  ctx.fillStyle = "#101a6b";
+  ctx.fillText(finished ? "DEAL" : "DRAW", 743, 583);
   ctx.font = "700 13px Arial";
   ctx.fillStyle = "#ffffff";
   ctx.textAlign = "left";
   ctx.fillText("JACKS OR BETTER", 56, 616);
   ctx.textAlign = "center";
-  ctx.fillText("GAME OVER", MON_W / 2, 616);
+  ctx.fillText(finished ? "GAME OVER" : "HOLD CARDS, THEN DRAW", MON_W / 2, 616);
 }
 
 function invert3x3(m) {
@@ -153,6 +162,7 @@ function invert3x3(m) {
 //   tint    [r, g, b] multipliers: a camera colour cast
 //   glare   index of a card whose corner is washed out by a reflection (-1 = none)
 //   stray   true = a white card-sized object sits in the room beside the monitor
+//   finished  true = the screen shows a finished hand (DEAL, GAME OVER) instead of one waiting for holds
 // A null entry in hand draws a card back.
 export function createSynth(images, width = 1280, height = 720, seed = 1) {
   const random = makeRandom(seed);
@@ -172,10 +182,10 @@ export function createSynth(images, width = 1280, height = 720, seed = 1) {
   return function render(hand, options = {}) {
     const {
       scale = 0.85, rotate = 0, jitter = 0, blur = 0, gain = 1, noise = 0,
-      shiftX = 0, shiftY = 0, held = [], room = 42, tint = [1, 1, 1], glare = -1, stray = false,
+      shiftX = 0, shiftY = 0, held = [], room = 42, tint = [1, 1, 1], glare = -1, stray = false, finished = false,
     } = options;
 
-    drawMonitor(monitorCtx, images, hand, held, glare);
+    drawMonitor(monitorCtx, images, hand, held, glare, finished);
     const source = monitorCtx.getImageData(0, 0, MON_W, MON_H).data;
 
     const mw = scale * width;

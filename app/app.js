@@ -3,16 +3,17 @@ import { RANKS, HAND_NAMES, handCategory } from "../src/engine.js";
 import { createAdvisor, fullReturn } from "../src/fast.js";
 import { createVision } from "../src/vision.js";
 import { createAdviceTracker } from "./advice.js";
+import { createPhaseReader } from "../src/phase.js";
 
 const $ = (id) => document.getElementById(id);
 const DEMO = new URLSearchParams(location.search).has("demo"); // fake camera, for testing without one
 const DEMO_STILL = new URLSearchParams(location.search).has("still"); // demo keeps one hand on screen (for example pictures)
+const DEMO_FINISHED = new URLSearchParams(location.search).has("finished"); // demo shows a finished hand (DEAL, GAME OVER)
 
 // ---------- settings ----------
 
 const HANDS = [
   // [settings key, label, engine category]
-  ["royal", "Royal flush (fewer than 5 coins)", 9],
   ["sf", "Straight flush", 8],
   ["quads", "Four of a kind", 7],
   ["fullHouse", "Full house", 6],
@@ -24,8 +25,7 @@ const HANDS = [
 ];
 const PRESETS = [[9, 6], [9, 5], [8, 6], [8, 5], [7, 5], [6, 5]];
 const DEFAULTS = {
-  pays: { royal: 250, royalMax: 4000, sf: 50, quads: 25, fullHouse: 9, flush: 6, straight: 4, trips: 3, twoPair: 2, jacks: 1 },
-  coins: 5,
+  pays: { royalMax: 4000, sf: 50, quads: 25, fullHouse: 9, flush: 6, straight: 4, trips: 3, twoPair: 2, jacks: 1 },
   showNumbers: true,
   speak: false,
   steady: true,
@@ -43,7 +43,6 @@ function loadSettings() {
         const value = saved.pays?.[key];
         if (Number.isInteger(value) && value >= 0 && value <= 1_000_000) settings.pays[key] = value;
       }
-      if ([1, 2, 3, 4, 5].includes(saved.coins)) settings.coins = saved.coins;
       for (const key of ["showNumbers", "speak", "steady", "hideAfterDraw", "collapsed"]) {
         if (typeof saved[key] === "boolean") settings[key] = saved[key];
       }
@@ -64,13 +63,17 @@ function saveSettings() {
 
 const settings = loadSettings();
 
-// Payouts for the whole bet (not per coin), indexed by engine hand category.
-// Working in whole coins keeps every figure an exact integer.
+// The owner always bets the maximum, five coins, so the bet is fixed and the
+// royal flush always pays its five-coin total.
+const COINS = 5;
+
+// Payouts for the whole five-coin bet (not per coin), indexed by engine hand
+// category. Working in whole coins keeps every figure an exact integer.
 function payArray(from = settings) {
-  const { pays, coins } = from;
+  const { pays } = from;
   const pay = new Array(10).fill(0);
-  for (const [key, , category] of HANDS) pay[category] = pays[key] * coins;
-  if (coins === 5) pay[9] = pays.royalMax;
+  for (const [key, , category] of HANDS) pay[category] = pays[key] * COINS;
+  pay[9] = pays.royalMax;
   return pay;
 }
 
@@ -104,17 +107,6 @@ function buildSetup() {
       settingsChanged();
     });
     $("presets").appendChild(button);
-  }
-
-  for (let coins = 1; coins <= 5; coins++) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.textContent = String(coins);
-    button.addEventListener("click", () => {
-      settings.coins = coins;
-      settingsChanged();
-    });
-    $("coins").appendChild(button);
   }
 
   for (const [id, key] of [["opt-numbers", "showNumbers"], ["opt-speak", "speak"], ["opt-steady", "steady"], ["opt-finished", "hideAfterDraw"]]) {
@@ -176,11 +168,6 @@ function showSettings() {
   for (const [key] of HANDS) $(`pay-${key}`).value = settings.pays[key];
   $("royal-max").value = settings.pays.royalMax;
   markPreset();
-  [...$("coins").children].forEach((button, i) => button.setAttribute("aria-pressed", String(i + 1 === settings.coins)));
-  $("coins-hint").textContent =
-    settings.coins === 5
-      ? "Five coins is the usual choice: it unlocks the big royal flush payout."
-      : "With fewer than five coins the royal flush pays much less, and the best play can change.";
   $("opt-numbers").checked = settings.showNumbers;
   $("opt-speak").checked = settings.speak;
   $("opt-steady").checked = settings.steady;
@@ -213,7 +200,7 @@ function showError(text) {
 function showReturn() {
   $("return-out").textContent = "Working it out…";
   setTimeout(() => {
-    const value = fullReturn(payArray()) / settings.coins;
+    const value = fullReturn(payArray()) / COINS;
     $("return-out").textContent =
       `With perfect play this machine pays back ${(value * 100).toFixed(4)}% of the money bet over the long run.`;
   }, 30);
@@ -232,6 +219,8 @@ let run = null;
 // The card reader and the strategy tables are slow to build, so they are kept
 // between visits and only rebuilt when the pay table changes.
 let cachedReader = null;
+let cachedPhaseReader; // undefined = not loaded yet, null = unavailable
+const PHASE_EVERY_MS = 900; // the screen labels are read at most this often (it is slow work)
 let cachedAdvisor = { key: "", advisor: null };
 
 function buildTiles() {
@@ -282,9 +271,9 @@ function showAdvice(current, hand) {
     tile.lastChild.textContent = best.hold[i] ? "HOLD" : "throw";
   });
   const dealt = HAND_NAMES[handCategory(...hand)];
-  const { coins, showNumbers, speak } = current.settings;
+  const { showNumbers, speak } = current.settings;
   $("detail").textContent = showNumbers
-    ? `You have: ${dealt}. Best play is worth ${(best.ev / coins).toFixed(4)} coins per coin bet on average.`
+    ? `You have: ${dealt}. Best play is worth ${(best.ev / COINS).toFixed(4)} coins per coin bet on average.`
     : `You have: ${dealt}.`;
   if (speak && "speechSynthesis" in window) {
     const positions = best.hold.map((keep, i) => (keep ? i + 1 : 0)).filter(Boolean);
@@ -352,7 +341,19 @@ function drawOverlay(current, result, state) {
 function handleFrame(current, image, frameId, startedAt) {
   const result = current.process(image);
   const now = performance.now();
-  const state = current.tracker.frame({ hand: result.hand, time: now, frameId });
+  // What the screen labels say (DRAW, DEAL, GAME OVER...). Read when the cards
+  // change and every so often after that, not on every picture.
+  let phase;
+  if (current.readPhase && result.quads) {
+    const key = result.hand ? result.hand.join(",") : "";
+    if (now - current.phaseAt > PHASE_EVERY_MS || (key && key !== current.phaseKey)) {
+      current.phase = current.readPhase(image, result.quads).phase;
+      current.phaseAt = now;
+      current.phaseKey = key;
+    }
+    phase = current.phase;
+  }
+  const state = current.tracker.frame({ hand: result.hand, time: now, frameId, phase });
   if (state.changed) render(current, state);
 
   let status;
@@ -425,7 +426,7 @@ async function makeDemoSource() {
       const picked = new Set();
       while (picked.size < 5) picked.add(Math.floor(random() * 52));
       hand = [...picked];
-      options = { scale: 0.8, rotate: random() * 4 - 2, jitter: 0.012, blur: 0.8, gain: 0.9, noise: 4 };
+      options = { scale: 0.8, rotate: random() * 4 - 2, jitter: 0.012, blur: 0.8, gain: 0.9, noise: 4, finished: DEMO_FINISHED };
       changeAt = now + 3000;
     }
     // For the first moment of each hand show card backs, as a real deal does.
@@ -463,6 +464,7 @@ async function start() {
   const current = {
     active: false, settings: chosen, process: null, advisor: null, tracker: null, ctx: null,
     stream: null, wakeLock: null, timer: null, hold: null, demoFrame: null, demoCount: 0,
+    readPhase: null, phase: "unknown", phaseAt: -Infinity, phaseKey: "",
     lastFrameId: null, times: [], frames: 0, lastSpeedAt: 0,
   };
   try {
@@ -478,6 +480,16 @@ async function start() {
       cachedReader = createVision(templates);
     }
     current.process = cachedReader;
+    if (cachedPhaseReader === undefined) {
+      // Optional: without the word shapes the app still works, it just cannot
+      // read the screen labels.
+      try {
+        cachedPhaseReader = createPhaseReader(await (await fetch("words.json", { cache: "no-store" })).json());
+      } catch {
+        cachedPhaseReader = null;
+      }
+    }
+    current.readPhase = cachedPhaseReader;
     await new Promise((resolve) => setTimeout(resolve, 30)); // let "Getting ready" paint
     const key = pay.join(",");
     if (cachedAdvisor.key !== key) cachedAdvisor = { key, advisor: createAdvisor(pay) };
@@ -529,7 +541,11 @@ async function start() {
     current.timer = setInterval(() => {
       if (!current.active) return;
       const state = current.tracker.tick(performance.now());
-      if (state.changed) render(current, state);
+      if (state.changed) {
+        render(current, state);
+        // The status line must not go on describing cards that were just cleared.
+        $("status").textContent = "Looking for five cards…";
+      }
     }, 150);
     keepAwake(current);
     if (DEMO) demoLoop(current);
